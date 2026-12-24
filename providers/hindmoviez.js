@@ -1,7 +1,7 @@
 var SPECS = {
-  origin: 'https://hindmovie.icu',
+  origin: 'https://v5.hindmovie.im',
   mvlink: 'https://mvlink.blog',
-  hshare: 'https://hshare.ink',
+  hshare: 'https://hshare.lol',
 };
 
 function extract(ctx) {
@@ -512,7 +512,7 @@ function extract(ctx) {
       })
       .then(function (mvHtml) {
         var hshareRe =
-          /href="(?:https:\/\/hshare\.ink\/\?id=([^"]+)|https:\/\/hshare\.ink\/dl\/([^"]+))"/gi;
+          /href="(?:https:\/\/hshare\.(?:ink|lol)\/\?id=([^"]+)|https:\/\/hshare\.(?:ink|lol)\/dl\/([^"]+))"/gi;
         var hshareIds = [];
         var m;
         while ((m = hshareRe.exec(mvHtml))) {

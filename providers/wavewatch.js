@@ -1,7 +1,8 @@
-// Wavewatch (wavewatch.cc): French VF / VFQ / VOSTFR server list from its Playerix page, keyed by TMDB id.
+// Wavewatch: WWEmbed source list, then Moviez HLS.
 // Pack prelude: _fr_anime_embeds.js.
 var SPECS = {
-  apiBase: 'https://apis.wavewatch.cc',
+  apiBase: 'https://wwembed.wavewatch.bond',
+  moviezOrigin: 'https://api.moviez.ac',
   maxEmbeds: 40,
 };
 
@@ -76,62 +77,94 @@ function extract(ctx) {
   if (!api || !/^\d+$/.test(tmdb)) return Promise.resolve([]);
 
   var page = isTv
-    ? api + '/playerix.php?type=tv&id=' + tmdb + '&s=' + season + '&e=' + episode
-    : api + '/playerix.php?type=movie&id=' + tmdb;
-  var playHeaders = { 'User-Agent': WAVEWATCH_UA, Referer: api + '/' };
+    ? api + '/api/v1/streaming/ww-tv-' + tmdb + '-s' + season + '-e' + episode
+    : api + '/api/v1/streaming/ww-movie-' + tmdb;
+  var moviezOrigin = String(cfg.moviezOrigin || SPECS.moviezOrigin).replace(/\/$/, '');
+  var playHeaders = {
+    'User-Agent': WAVEWATCH_UA,
+    Referer: moviezOrigin + '/',
+    Origin: moviezOrigin,
+  };
+
+  function parseSources(html) {
+    var m = String(html || '').match(/var _src=(\[[\s\S]*?\]);/);
+    if (!m) return [];
+    try {
+      var parsed = JSON.parse(m[1]);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function resolveMoviez(embedUrl, lang) {
+    return ctx
+      .fetch(embedUrl, { headers: { 'User-Agent': WAVEWATCH_UA, Referer: api + '/' } })
+      .then(function (r) {
+        return r.ok ? r.text() : '';
+      })
+      .then(function (html) {
+        var m = String(html || '').match(/window\.P2\s*=\s*(\{[\s\S]*?\});/);
+        if (!m) return [];
+        var token = '';
+        try {
+          token = String((JSON.parse(m[1]) || {}).t || '');
+        } catch (e) {
+          return [];
+        }
+        if (!token) return [];
+        return ctx
+          .fetch(moviezOrigin + '/api/v2/stream', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+              'User-Agent': WAVEWATCH_UA,
+              Origin: moviezOrigin,
+              Referer: embedUrl,
+            },
+            body: JSON.stringify({ t: token }),
+          })
+          .then(function (sr) {
+            return sr.ok ? sr.json() : null;
+          })
+          .then(function (data) {
+            var hls = data && data.hls ? String(data.hls) : '';
+            if (!/^https?:\/\//i.test(hls)) return [];
+            var meta = WAVEWATCH_LANGS[wavewatchLangKey(lang)] || WAVEWATCH_LANGS.vf;
+            var row = {
+              url: hls,
+              name: 'Wavewatch · Moviez',
+              title: meta.title,
+              quality: 'HD',
+              headers: playHeaders,
+            };
+            if (meta.language) row.language = meta.language;
+            return [row];
+          });
+      })
+      .catch(function () {
+        return [];
+      });
+  }
 
   return ctx
-    .fetch(page, { headers: { 'User-Agent': WAVEWATCH_UA, Referer: 'https://wwembed.wavewatch.cc/' } })
+    .fetch(page, { headers: { 'User-Agent': WAVEWATCH_UA, Referer: 'https://wavewatch.bond/' } })
     .then(function (r) {
       return r.ok ? r.text() : '';
     })
     .then(function (html) {
-      var seen = {};
-      var direct = [];
-      var embeds = [];
-      wavewatchParse(html).forEach(function (s) {
-        var dedupe = s.hostUrl || s.url;
-        if (seen[dedupe]) return;
-        seen[dedupe] = true;
-        var meta = WAVEWATCH_LANGS[s.lang];
-        if (s.fmt === 'm3u8' || s.fmt === 'mp4') {
-          var row = {
-            url: s.url,
-            name: 'Wavewatch · ' + frAnimeHostName(s.hostUrl || s.url),
-            title: meta.title,
-            headers: playHeaders,
-          };
-          if (meta.language) row.language = meta.language;
-          direct.push(row);
-          return;
+      var sources = parseSources(html);
+      var moviez = null;
+      for (var i = 0; i < sources.length; i++) {
+        var url = String((sources[i] && sources[i].url) || '');
+        if (/api\.moviez\.ac/i.test(url)) {
+          moviez = sources[i];
+          break;
         }
-        if (WAVEWATCH_SKIP_HOSTS.test(frAnimeHost(s.hostUrl || s.url))) return;
-        embeds.push({ url: s.url, hostUrl: s.hostUrl || s.url, meta: meta });
-      });
-
-      var picked = embeds.slice(0, Number(cfg.maxEmbeds) || SPECS.maxEmbeds);
-      return Promise.all(
-        picked.map(function (e) {
-          return frAnimeResolveEmbed(ctx, e.url, api + '/').then(function (rows) {
-            return (rows || []).map(function (r) {
-              var out = Object.assign({}, r, {
-                name: 'Wavewatch · ' + (r.name || frAnimeHostName(e.hostUrl)),
-                title: e.meta.title + (r.quality ? ' · ' + r.quality : ''),
-              });
-              if (e.meta.language) out.language = e.meta.language;
-              else delete out.language;
-              return out;
-            });
-          });
-        }),
-      ).then(function (groups) {
-        var out = {};
-        return direct.concat([].concat.apply([], groups)).filter(function (r) {
-          if (!r || !r.url || out[r.url]) return false;
-          out[r.url] = true;
-          return true;
-        });
-      });
+      }
+      if (!moviez) return [];
+      return resolveMoviez(moviez.url, moviez.language);
     })
     .catch(function () {
       return [];

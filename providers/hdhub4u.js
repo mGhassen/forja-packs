@@ -1,5 +1,5 @@
 var SPECS = {
-  "base": "https://new6.hdhub4u.cl",
+  "base": "https://new18.hdhub4u.cl",
   "searchApi": "https://search.pingora.fyi/collections/post/documents/search",
   "domainsUrl": "https://raw.githubusercontent.com/mGhassen/forja-packs/main/domains.json",
   "tmdbKey": "439c478a771f35c05022f9feabcca01c"
@@ -27,12 +27,22 @@ function extract(ctx) {
     return ctx.fetch(url, { headers: hdrs(extra) }).then(function (r) { return r.json(); });
   }
 
+  function normalizeBase(url) {
+    var u = String(url || domain || '').replace(/\/$/, '');
+    // new6 permanently redirects to new18 — prefer the live host.
+    if (/new\d+\.hdhub4u\.cl$/i.test(u.replace(/^https?:\/\//i, '').split('/')[0])) {
+      var n = parseInt((u.match(/new(\d+)\.hdhub4u\.cl/i) || [])[1], 10) || 0;
+      if (n > 0 && n < 18) return 'https://new18.hdhub4u.cl';
+    }
+    return u || 'https://new18.hdhub4u.cl';
+  }
+
   function latestDomain() {
     return fetchJson(domainsUrl, { 'User-Agent': ua })
       .then(function (j) {
-        return (j && (j.HDHUB4u || j.HDHub4u || j.hdhub4u)) || domain;
+        return normalizeBase((j && (j.HDHUB4u || j.HDHub4u || j.hdhub4u)) || domain);
       })
-      .catch(function () { return domain; });
+      .catch(function () { return normalizeBase(domain); });
   }
 
   function getTmdb() {
@@ -128,6 +138,104 @@ function extract(ctx) {
     if (q >= 720) return '720p';
     if (q >= 480) return '480p';
     return 'Unknown';
+  }
+
+  function googleFileIdFromUrl(url) {
+    var u = String(url || '');
+    var m =
+      u.match(/\/file\/d\/([A-Za-z0-9_-]{20,})/i) ||
+      u.match(/[?&]id=([A-Za-z0-9_-]{20,})(?:&|$)/i) ||
+      u.match(/https?:\/\/[^\/?#]+\/([A-Za-z0-9_-]{25,})(?:\?|#|$)/i);
+    return m ? m[1] : '';
+  }
+
+  function googleUserContentUrl(fileId) {
+    return (
+      'https://drive.usercontent.google.com/download?id=' +
+      encodeURIComponent(fileId) +
+      '&export=download&confirm=t'
+    );
+  }
+
+  // HubDrive /file/<id> → POST ajax → GDrive id (often buried in workers.dev path) → usercontent.
+  function extractHubDrive(hubDriveUrl) {
+    var fileId = '';
+    var origin = '';
+    try {
+      var parsed = new URL(hubDriveUrl);
+      origin = parsed.origin;
+      var pm = parsed.pathname.match(/\/file\/(\d+)/i);
+      if (pm) fileId = pm[1];
+    } catch (e) {
+      var m2 = String(hubDriveUrl || '').match(/\/file\/(\d+)/i);
+      if (m2) fileId = m2[1];
+    }
+    if (!fileId || !origin) return Promise.resolve([]);
+    return ctx
+      .fetch(origin + '/ajax.php?ajax=direct-download', {
+        method: 'POST',
+        headers: hdrs({
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'X-Requested-With': 'XMLHttpRequest',
+          Referer: hubDriveUrl,
+          Accept: 'application/json',
+        }),
+        body: 'id=' + encodeURIComponent(fileId),
+      })
+      .then(function (r) {
+        return r.json();
+      })
+      .then(function (j) {
+        if (!j || String(j.code) !== '200') return [];
+        var gd = (j.data && j.data.gd) || '';
+        var gfid = googleFileIdFromUrl(gd);
+        if (!gfid) return [];
+        var size = '';
+        if (j.data && j.data.s) {
+          var bytes = Number(j.data.s) || 0;
+          if (bytes > 0) size = (bytes / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+        }
+        var title = (j.data && j.data.n) || '';
+        var qm = title.match(/(\d{3,4})[pP]|4[kK]/);
+        var quality = qm ? (qm[1] ? parseInt(qm[1], 10) : 2160) : 1080;
+        ctx.log('hubdrive gfid=' + gfid);
+        return [
+          {
+            name: 'HubDrive',
+            title: title || undefined,
+            quality: quality,
+            url: googleUserContentUrl(gfid),
+            size: size || undefined,
+          },
+        ];
+      })
+      .catch(function () {
+        return [];
+      });
+  }
+
+  // HubCDN interstitial embeds base64 reurl → hubcdn.club/dl/?link=<googleusercontent>.
+  function extractHubCdn(url) {
+    return fetchText(url).then(function (html) {
+      var rm = String(html || '').match(/var\s+reurl\s*=\s*["']([^"']+)["']/i);
+      if (!rm) return [];
+      var reurl = rm[1];
+      var qm = reurl.match(/[?&]r=([^&]+)/i);
+      if (!qm) return [];
+      var decoded = '';
+      try {
+        decoded = atobCompat(qm[1]);
+      } catch (e) {
+        return [];
+      }
+      var linkM = String(decoded).match(/[?&]link=(https?:\/\/[^&\s]+)/i);
+      var play = linkM ? decodeURIComponent(linkM[1]) : '';
+      if (!play || !/googleusercontent\.com|drive\.usercontent\.google\.com/i.test(play)) {
+        return [];
+      }
+      ctx.log('hubcdn playable');
+      return [{ name: 'HubCDN', quality: 0, url: play, size: '' }];
+    }).catch(function () { return []; });
   }
 
   function hubCloudExtractor(url, referer) {
@@ -267,11 +375,15 @@ function extract(ctx) {
       });
     }
     if (/hubcloud/i.test(hostname)) return hubCloudExtractor(url, referer);
-    if (/hubcdn\.|hubdrive/i.test(hostname)) {
-      return fetchText(url, { Referer: referer || url })
-        .then(function (html) { return extractHubTargets(html, url); })
-        .catch(function () { return []; });
+    if (/hubdrive/i.test(hostname)) {
+      return extractHubDrive(url).then(function (direct) {
+        if (direct.length) return direct;
+        return fetchText(url, { Referer: referer || url })
+          .then(function (html) { return extractHubTargets(html, url); })
+          .catch(function () { return []; });
+      });
     }
+    if (/hubcdn/i.test(hostname)) return extractHubCdn(url);
     // Intermediate archive pages that list HubDrive / HubCloud / HubCDN buttons.
     if (/hblinks|hublinks|hb-?links/i.test(hostname)) {
       return fetchText(url, { Referer: referer || url })

@@ -15,6 +15,10 @@ function extract(ctx) {
     ctx.type === 'movie'
       ? origin + '/movie/' + tmdbId + '/'
       : origin + '/tv/' + tmdbId + '/' + (ctx.season || 1) + '/' + (ctx.episode || 1) + '/';
+  var pageHeaders = {
+    'User-Agent': ua,
+    Referer: origin + '/',
+  };
   var headers = {
     'User-Agent': ua,
     Referer: origin + '/',
@@ -26,8 +30,40 @@ function extract(ctx) {
     return j.result;
   }
 
+  function sniffPlayable() {
+    if (typeof ctx.browserSniff !== 'function') {
+      ctx.error('vidcore: no playable streams');
+      return Promise.resolve([]);
+    }
+    ctx.log('vidcore sniff ' + page);
+    return ctx.browserSniff(page, { timeoutMs: 28000 }).then(function (payload) {
+      var urls = (payload && payload.urls) || [];
+      var cookie = payload && payload.cookie ? String(payload.cookie) : '';
+      var hdrs = {
+        'User-Agent': ua,
+        Referer: origin + '/',
+      };
+      if (cookie) hdrs.Cookie = cookie;
+      var seen = {};
+      var out = [];
+      urls.forEach(function (u) {
+        u = String(u || '');
+        if (!/\.m3u8(\?|$)/i.test(u) || seen[u]) return;
+        if (!/master\.m3u8/i.test(u) && /index-s\d+p/i.test(u)) return;
+        seen[u] = 1;
+        out.push({
+          url: u,
+          name: 'VidCore',
+          headers: hdrs,
+        });
+      });
+      if (!out.length) ctx.error('vidcore: no playable streams');
+      return out;
+    });
+  }
+
   return ctx
-    .fetch(page, { headers: headers })
+    .fetch(page, { headers: pageHeaders })
     .then(function (r) {
       return r.text();
     })
@@ -37,7 +73,7 @@ function extract(ctx) {
         [])[1];
       if (!text) {
         ctx.error('vidcore: page token missing');
-        return [];
+        return sniffPlayable();
       }
       // Stage 1 trades the page token for a session token; stage 2 turns that into the servers and stream URLs.
       return ctx
@@ -49,7 +85,7 @@ function extract(ctx) {
           var s1 = validate(j);
           if (!s1 || !s1.stage1) {
             ctx.error('vidcore: enc-vidcore stage 1 failed');
-            return null;
+            return sniffPlayable();
           }
           return ctx
             .fetch(s1.stage1, {
@@ -67,11 +103,12 @@ function extract(ctx) {
             });
         })
         .then(function (j) {
-          if (!j) return [];
+          if (!j) return sniffPlayable();
+          if (Array.isArray(j)) return j;
           var parts = validate(j);
           if (!parts || !parts.servers || !parts.stream) {
             ctx.error('vidcore: enc-vidcore stage 2 failed');
-            return [];
+            return sniffPlayable();
           }
           var hdrs = Object.assign({}, headers, { 'X-CSRF-Token': parts.token || '' });
           return ctx
@@ -137,8 +174,8 @@ function extract(ctx) {
                   });
                   return Promise.all(tasks).then(function (groups) {
                     var out = [].concat.apply([], groups);
-                    if (!out.length) ctx.error('vidcore: no playable streams');
-                    return out;
+                    if (out.length) return out;
+                    return sniffPlayable();
                   });
                 });
             });
@@ -146,6 +183,6 @@ function extract(ctx) {
     })
     .catch(function (e) {
       ctx.error(e && e.message ? e.message : e);
-      return [];
+      return sniffPlayable();
     });
 }

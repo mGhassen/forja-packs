@@ -1,15 +1,17 @@
 var SPECS = {
-  "api": "https://api.streamflix.app",
-  "configPath": "/config/config-streamflix2.json",
-  "tmdbKey": "439c478a771f35c05022f9feabcca01c"
+  api: 'https://api.streamflix.app',
+  api2: 'https://api2.streamflix.app',
+  configPath: '/config/config-streamflix2.json',
+  tmdbKey: '439c478a771f35c05022f9feabcca01c',
 };
 
 function extract(ctx) {
   var cfg = Object.assign({}, SPECS, ctx.config || {});
-  var api = cfg.api.replace(/\/$/, '');
-  var configPath = String(cfg.configPath || '/config/config-streamflix2.json');
+  var api = String(cfg.api || SPECS.api).replace(/\/$/, '');
+  var api2 = String(cfg.api2 || SPECS.api2).replace(/\/$/, '');
+  var configPath = String(cfg.configPath || SPECS.configPath);
   if (configPath.charAt(0) !== '/') configPath = '/' + configPath;
-  var tmdbKey = cfg.tmdbKey;
+  var tmdbKey = cfg.tmdbKey || SPECS.tmdbKey;
   var ua =
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36';
   var headers = {
@@ -42,12 +44,23 @@ function extract(ctx) {
     return out;
   }
 
+  function encodePath(path) {
+    return String(path || '')
+      .replace(/^\//, '')
+      .split('/')
+      .map(function (part) {
+        return encodeURIComponent(part);
+      })
+      .join('/');
+  }
+
   function rowsFrom(bases, path, quality) {
+    var encoded = encodePath(path);
     return (bases || [])
       .filter(Boolean)
       .map(function (base) {
         return {
-          url: String(base).replace(/\/$/, '') + '/' + String(path).replace(/^\//, ''),
+          url: String(base).replace(/\/$/, '') + '/' + encoded,
           name: 'StreamFlix',
           quality: quality || '',
           headers: { 'User-Agent': ua, Referer: api + '/' },
@@ -57,7 +70,10 @@ function extract(ctx) {
 
   function tmdbTitle() {
     if (String(ctx.title || '').trim()) {
-      return Promise.resolve({ title: String(ctx.title).trim(), year: String(ctx.year || '').substring(0, 4) });
+      return Promise.resolve({
+        title: String(ctx.title).trim(),
+        year: String(ctx.year || '').substring(0, 4),
+      });
     }
     var kind = isTv ? 'tv' : 'movie';
     return getJson(
@@ -83,8 +99,6 @@ function extract(ctx) {
       .trim();
   }
 
-  // Catalog mixes movies and shows, and TMDB ids overlap across the two.
-  // Match only entries of the requested kind: by TMDB id, else by exact title (+ year when known).
   function pickBest(catalog, meta) {
     var sameKind = catalog.filter(function (item) {
       return !!(item && item.isTV) === isTv;
@@ -106,7 +120,6 @@ function extract(ctx) {
     );
   }
 
-  // CDN answers 307 → 404 for missing files; keep only rows that resolve.
   function liveRows(rows) {
     return Promise.all(
       rows.map(function (row) {
@@ -124,6 +137,16 @@ function extract(ctx) {
     });
   }
 
+  function episodeLink(detail, season, episode) {
+    var seasons = (detail && detail.seasons) || [];
+    var row = seasons.filter(function (s) {
+      return Number(s && s.season) === Number(season);
+    })[0];
+    var eps = (row && row.episodes) || [];
+    var ep = eps[episode - 1] || eps[episode];
+    return ep && ep.link ? String(ep.link) : '';
+  }
+
   return Promise.all([getJson(api + '/data.json'), getJson(api + configPath), tmdbTitle()])
     .then(function (triple) {
       var catalog = (triple[0] && triple[0].data) || [];
@@ -136,13 +159,22 @@ function extract(ctx) {
         var movieBases = uniqueBases(config.premium, config.movies, config.download);
         return liveRows(rowsFrom(movieBases, best.movielink, '1080p'));
       }
+      if (!best.moviekey) return [];
       var tvBases = uniqueBases(config.premium, config.tv, config.download);
-      if (!tvBases.length || !best.moviekey) return [];
+      if (!tvBases.length) return [];
       var s = ctx.season || 1;
       var e = ctx.episode || 1;
-      return liveRows(rowsFrom(tvBases, 'tv/' + best.moviekey + '/s' + s + '/episode' + e + '.mkv', '1080p'));
+      return getJson(api2 + '/' + encodeURIComponent(best.moviekey)).then(function (payload) {
+        var link = episodeLink(payload && payload.data, s, e);
+        if (!link) {
+          ctx.log('streamflix episode miss ' + best.moviekey + ' S' + s + 'E' + e);
+          return [];
+        }
+        return liveRows(rowsFrom(tvBases, link, '720p'));
+      });
     })
-    .catch(function () {
+    .catch(function (err) {
+      ctx.log('streamflix fail ' + (err && err.message ? err.message : err));
       return [];
     });
 }

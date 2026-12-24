@@ -22,8 +22,9 @@ function extract(ctx) {
   var isTv = ctx.type !== 'movie';
 
   function validate(j) {
-    if (!j || j.status !== 200) return null;
-    return j.result;
+    if (!j || Number(j.status) !== 200) return null;
+    if (j.result != null) return j.result;
+    return j.data != null ? j : null;
   }
 
   function base64urlDecodeBin(s) {
@@ -83,6 +84,7 @@ function extract(ctx) {
               url: u,
               name: 'CineJoy' + (label ? ' ' + label : ''),
               headers: { 'User-Agent': ua, Referer: origin + '/' },
+              pngStrip: 'auto',
             },
           ]);
         }

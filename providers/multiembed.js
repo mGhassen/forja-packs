@@ -1,37 +1,75 @@
+// 2Embed / MultiEmbed — live front door is 2embed.stream (2embed.cc sinkholed).
+// Movie alt path: altserver → videoplayback → dhcplay shell → hanerix (StreamWish) packed HLS.
+// TV alt path: playertv → nontongo servers → nested embeds → hop / unpack.
+// Shared stack still points at vidcore.io (was vidcore.net); used as a secondary hop target.
 var SPECS = {
-  "api": "https://api.2embed.cc",
-  "embed": "https://www.2embed.cc"
+  origin: 'https://2embed.stream',
+  vidcore: 'https://vidcore.io',
+  playerMap: {
+    'dhcplay.com': 'hanerix.com',
+  },
 };
 
 function extract(ctx) {
   var cfg = Object.assign({}, SPECS, ctx.config || {});
-  var api = cfg.api;
-  var embedBase = cfg.embed;
+  var origin = String(cfg.origin || '').replace(/\/$/, '');
+  var vidcore = String(cfg.vidcore || '').replace(/\/$/, '');
+  var playerMap = cfg.playerMap || {};
   var ua =
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-  var headers = { 'User-Agent': ua, Referer: embedBase + '/' };
-  var tmdbId = String(ctx.tmdbId);
-  var mediaType = ctx.type === 'movie' ? 'movie' : 'tv';
+  var tmdbId = String(ctx.tmdbId || '').trim();
+  if (!tmdbId) return Promise.resolve([]);
+  var isMovie = ctx.type === 'movie';
   var season = ctx.season || 1;
   var episode = ctx.episode || 1;
+  var headers = { 'User-Agent': ua, Referer: origin + '/', Accept: 'text/html,*/*' };
+  var label = ctx.pluginId === 'multiembed' ? 'MultiEmbed' : '2Embed';
 
-  ctx.log('start tmdb=' + tmdbId + ' type=' + mediaType);
-
-  function getText(url, extra) {
-    return ctx.fetch(url, { headers: Object.assign({}, headers, extra || {}) }).then(function (r) {
-      return r.text();
-    });
+  function headerGet(r, name) {
+    if (!r || !r.headers) return '';
+    if (r.headers.get) {
+      return r.headers.get(name) || r.headers.get(String(name).toLowerCase()) || '';
+    }
+    return '';
   }
 
-  function getJson(url, extra) {
-    return ctx.fetch(url, { headers: Object.assign({}, headers, extra || {}) }).then(function (r) {
-      return r.json();
-    });
+  function getText(url, extra) {
+    return ctx
+      .fetch(url, { headers: Object.assign({}, headers, extra || {}), redirect: 'follow' })
+      .then(function (r) {
+        return r.text().then(function (t) {
+          return { url: r.url || url, status: r.status, text: t };
+        });
+      });
+  }
+
+  function headLocation(url, extra) {
+    return ctx
+      .fetch(url, {
+        headers: Object.assign({}, headers, extra || {}),
+        redirect: 'manual',
+      })
+      .then(function (r) {
+        return {
+          url: r.url || url,
+          status: r.status,
+          location: headerGet(r, 'location'),
+          text: '',
+        };
+      })
+      .catch(function () {
+        return { url: url, status: 0, location: '', text: '' };
+      });
   }
 
   function originOf(url) {
     var m = String(url || '').match(/^(https?:\/\/[^/]+)/i);
     return m ? m[1] : '';
+  }
+
+  function hostOf(url) {
+    var m = String(url || '').match(/^https?:\/\/([^/:]+)/i);
+    return m ? m[1].toLowerCase() : '';
   }
 
   function absUrl(u, base) {
@@ -44,325 +82,109 @@ function extract(ctx) {
     }
   }
 
-  function classifyServer(url) {
+  function mapPlayer(url) {
     var u = String(url || '');
-    if (/streamsrcs\.2embed\.cc\/swish/i.test(u)) return 'swish';
-    if (/streamsrcs\.2embed\.cc\/xps/i.test(u)) return 'xps';
-    if (/streamsrcs\.2embed\.cc\/vesy/i.test(u)) return 'vesy';
-    if (/streamsrcs\.2embed\.cc\/vcr/i.test(u)) return 'vcr';
-    if (/vidsrc\.buzz\//i.test(u)) return 'buzz';
-    if (/videm\.xyz\//i.test(u)) return 'videm';
-    return '';
+    var host = hostOf(u);
+    var mapped = playerMap[host];
+    if (!mapped) return u;
+    return u.replace(host, mapped);
   }
 
-  function parseServers(html) {
-    var servers = [];
-    var re = /onclick="go\('(https?:\/\/[^']+)'\)"/g;
-    var m;
-    while ((m = re.exec(html))) {
-      var type = classifyServer(m[1]);
-      if (!type) continue;
-      servers.push({ url: m[1], type: type });
+  function toBase(n, a) {
+    var alphabet = '0123456789abcdefghijklmnopqrstuvwxyz';
+    if (n === 0) return '0';
+    var s = '';
+    while (n > 0) {
+      s = alphabet.charAt(n % a) + s;
+      n = Math.floor(n / a);
     }
-    var ds = (html.match(/data-src="([^"]+)"/) || [])[1];
-    if (ds && !servers.some(function (s) { return s.url === ds; })) {
-      var type = classifyServer(ds) || 'swish';
-      servers.unshift({ url: ds, type: type });
-    }
-    return servers;
+    return s;
   }
 
-  function param(url, key) {
-    var m = String(url).match(new RegExp('[?&]' + key + '=([^&]+)'));
-    return m ? decodeURIComponent(m[1]) : '';
-  }
-
-  function resolveSrc(server) {
-    var content = mediaType === 'tv' ? 'tv' : 'movie';
-    if (server.type === 'swish') {
-      var hash = param(server.url, 'id') || server.url.split('/').pop();
-      return 'https://2vcdn.skin/e/' + hash;
-    }
-    if (server.type === 'xps') {
-      if (mediaType === 'tv') {
-        var tmdb = param(server.url, 'tmdb') || tmdbId;
-        var s = param(server.url, 's') || season;
-        var e = param(server.url, 'e') || episode;
-        return 'https://play.xpass.top/e/tv/' + tmdb + '/' + s + '/' + e + '?autostart=true';
-      }
-      var imdb = param(server.url, 'imdb');
-      return 'https://play.xpass.top/e/movie/' + imdb + (imdb ? '?autostart=true' : '');
-    }
-    if (server.type === 'vesy') {
-      return 'https://player.videasy.to/' + content + '/' + (param(server.url, 'tmdb') || tmdbId);
-    }
-    if (server.type === 'vcr') {
-      return (
-        'https://vidcore.net/' +
-        content +
-        '/' +
-        (param(server.url, 'tmdb') || tmdbId) +
-        (content === 'tv' ? '/' + season + '/' + episode : '') +
-        '/'
-      );
-    }
-    return server.url;
-  }
-
-  function balanced(html, openIdx) {
-    var open = html.charAt(openIdx);
-    var close = open === '[' ? ']' : '}';
-    var depth = 0;
-    var inStr = false;
-    var esc = false;
-    for (var i = openIdx; i < html.length; i++) {
-      var ch = html.charAt(i);
-      if (inStr) {
-        if (esc) esc = false;
-        else if (ch === '\\') esc = true;
-        else if (ch === '"') inStr = false;
-        continue;
-      }
-      if (ch === '"') {
-        inStr = true;
-        continue;
-      }
-      if (ch === open) depth++;
-      else if (ch === close) {
-        depth--;
-        if (depth === 0) return html.slice(openIdx, i + 1);
+  // Dean Edwards packer without the trailing `,0,{}` args that __engineUnpack requires.
+  function unpackPacked(html) {
+    var m = String(html || '').match(
+      /}\('((?:\\'|[^'])*)',(\d+),(\d+),'((?:\\'|[^'])*)'\.split\('\|'\)\)\)/
+    );
+    if (!m) return '';
+    var p = m[1].replace(/\\'/g, "'").replace(/\\\\/g, '\\');
+    var a = parseInt(m[2], 10) || 36;
+    var c = parseInt(m[3], 10) || 0;
+    var k = m[4].split('|');
+    while (c--) {
+      if (c < k.length && k[c]) {
+        p = p.replace(new RegExp('\\b' + toBase(c, a) + '\\b', 'g'), k[c]);
       }
     }
-    return '';
-  }
-
-  // xpass lists dead mirrors next to live 1x2 CDNs (NXDOMAIN / hang).
-  function isDeadCdn(url) {
-    return /pinecrestproductionworks\.shop|goldenmeadowproduction\.space/i.test(String(url));
-  }
-
-  function cdnRank(url) {
-    var u = String(url || '');
-    if (/1x2\.space\//i.test(u)) return 0;
-    if (/vidsrc\.buzz\/_stream|videm\.xyz\/_stream/i.test(u)) return 0;
-    if (/2vcdn\.skin\/stream\//i.test(u)) return 1;
-    if (/suprox\.xpass\.top/i.test(u)) return 3;
-    return 2;
-  }
-
-  function rankRows(rows) {
-    return (rows || []).slice().sort(function (a, b) {
-      return cdnRank(a && a.url) - cdnRank(b && b.url);
-    });
-  }
-
-  function playlistRows(playlistUrl, baseUrl, referer) {
-    var full = /^https?:/i.test(playlistUrl)
-      ? playlistUrl
-      : baseUrl.replace(/\/$/, '') + (playlistUrl.charAt(0) === '/' ? '' : '/') + playlistUrl;
-    return getJson(full, { Referer: referer, Origin: baseUrl, Accept: 'application/json,*/*' })
-      .then(function (data) {
-        var rows = [];
-        var items = data && Array.isArray(data.playlist) ? data.playlist : [];
-        items.forEach(function (item) {
-          (item && item.sources ? item.sources : []).forEach(function (source) {
-            if (!source || !source.file) return;
-            if (/\/video\/error|\/error\b/i.test(source.file)) return;
-            if (!/^https?:/i.test(source.file)) return;
-            if (isDeadCdn(source.file)) return;
-            rows.push({
-              url: source.file,
-              name: '2embed ' + (source.label || source.id || ''),
-              quality: source.label || '',
-              headers: { 'User-Agent': ua, Referer: 'https://play.xpass.top/' },
-            });
-          });
-        });
-        return rankRows(rows);
-      })
-      .catch(function () {
-        return [];
-      });
-  }
-
-  function followXps(xpsUrl) {
-    var xpsBase = 'https://play.xpass.top';
-    return getText(xpsUrl, { Referer: 'https://streamsrcs.2embed.cc/' }).then(function (html) {
-      var primary = '';
-      var dataKey = html.indexOf('var data=');
-      if (dataKey >= 0) {
-        var objStart = html.indexOf('{', dataKey);
-        var json = objStart >= 0 ? balanced(html, objStart) : '';
-        try {
-          var data = JSON.parse(json);
-          if (data && typeof data.playlist === 'string') primary = data.playlist;
-        } catch (e) {}
-      }
-      var backups = [];
-      var backupsKey = html.indexOf('var backups=');
-      if (backupsKey >= 0) {
-        var arrStart = html.indexOf('[', backupsKey);
-        var bjson = arrStart >= 0 ? balanced(html, arrStart) : '';
-        try {
-          backups = JSON.parse(bjson) || [];
-        } catch (e2) {}
-      }
-      // Prefer VIP / mdata paths (1x2) before flaky FIL/WIS mirrors.
-      backups = backups.slice().sort(function (a, b) {
-        function pathRank(u) {
-          u = String((u && u.url) || '');
-          if (/\/vip\//i.test(u)) return 0;
-          if (/\/mdata\//i.test(u)) return 1;
-          return 2;
-        }
-        return pathRank(a) - pathRank(b);
-      });
-      var paths = [];
-      if (primary) paths.push(primary);
-      backups.slice(0, 12).forEach(function (b) {
-        if (b && b.url) paths.push(b.url);
-      });
-      return Promise.all(paths.map(function (p) {
-        return playlistRows(p, xpsBase, xpsUrl);
-      })).then(function (groups) {
-        var out = rankRows([].concat.apply([], groups));
-        if (out.length) return out;
-        var m3u8 = html.match(/https?:\/\/[^"'\s]+\.m3u8[^"'\s]*/g) || [];
-        return rankRows(
-          m3u8
-            .filter(function (u) {
-              return !isDeadCdn(u);
-            })
-            .map(function (u) {
-              return {
-                url: u,
-                name: '2embed',
-                headers: { 'User-Agent': ua, Referer: 'https://play.xpass.top/' },
-              };
-            })
-        );
-      });
-    });
+    return p;
   }
 
   function unpackHtml(html) {
+    var packed = unpackPacked(html);
+    if (packed) return packed;
     try {
       if (globalThis.__engineUnpack) return globalThis.__engineUnpack(html) || html;
     } catch (e) {}
     return html;
   }
 
-  function followSwish(playerUrl) {
-    var origin = originOf(playerUrl) || 'https://2vcdn.skin';
-    return getText(playerUrl, { Referer: 'https://streamsrcs.2embed.cc/' }).then(function (html) {
-      var unpacked = unpackHtml(html);
-      // Prefer the site's primary playlist (hls4); fall back through mirrors.
-      var preferred =
-        (unpacked.match(/"hls4"\s*:\s*"([^"]+)"/) || [])[1] ||
-        (unpacked.match(/"hls2"\s*:\s*"([^"]+)"/) || [])[1] ||
-        (unpacked.match(/"hls3"\s*:\s*"([^"]+)"/) || [])[1] ||
-        (unpacked.match(/file\s*:\s*["'](https?:[^"']+)["']/) || [])[1] ||
-        (unpacked.match(/https?:\/\/[^"'\s]+\.m3u8[^"'\s]*/) || [])[0] ||
-        (html.match(/https?:\/\/[^"'\s]+\.m3u8[^"'\s]*/) || [])[0] ||
-        '';
-      var u = absUrl(preferred, origin + '/');
-      if (u && !isDeadCdn(u) && (/\.m3u8(\?|$)/i.test(u) || /\/stream\//i.test(u) || /\.txt(\?|$)/i.test(u))) {
-        return [
-          {
-            url: u,
-            name: '2embed Swish',
-            headers: { 'User-Agent': ua, Referer: origin + '/', Origin: origin },
-          },
-        ];
-      }
-      return ctx.hop(playerUrl).then(function (hopped) {
-        return hopped && hopped.length ? hopped : [];
+  function row(url, name, referer) {
+    var ref = referer || origin + '/';
+    var o = originOf(ref) || origin;
+    var out = {
+      url: url,
+      name: name || label,
+      headers: { 'User-Agent': ua, Referer: ref, Origin: o },
+    };
+    if (/\.m3u8(\?|$)/i.test(url)) out.pngStrip = 'force';
+    return out;
+  }
+
+  function streamUrlsFromHtml(html, pageUrl) {
+    var unpacked = unpackHtml(html);
+    var urls = [];
+    function push(u) {
+      u = absUrl(String(u || '').replace(/\\u0026/g, '&').replace(/\\\//g, '/'), pageUrl);
+      if (!u || !/^https?:/i.test(u)) return;
+      if (/\/video\/error|youtube\.com|llvpn\.|histats\.|googletag|\.vtt(\?|$)/i.test(u)) return;
+      if (urls.indexOf(u) >= 0) return;
+      urls.push(u);
+    }
+    var m;
+    // Prefer site primary playlist (hls4/hls2) before txt mirrors.
+    m = unpacked.match(/"hls4"\s*:\s*"([^"]+)"/);
+    if (m) push(m[1]);
+    m = unpacked.match(/"hls2"\s*:\s*"([^"]+)"/);
+    if (m) push(m[1]);
+    m = unpacked.match(/"hls3"\s*:\s*"([^"]+)"/);
+    if (m) push(m[1]);
+    m = unpacked.match(/file\s*:\s*["'](https?:[^"']+)["']/);
+    if (m) push(m[1]);
+    if (!urls.length) {
+      (unpacked.match(/https?:\/\/[^"'\s<>]+/g) || []).forEach(function (u) {
+        if (/\.m3u8(\?|$)/i.test(u) || /\/master\.txt(\?|$)/i.test(u) || /\/hls[0-9]?\//i.test(u)) {
+          push(u);
+        }
       });
-    });
-  }
-
-  function parsePlayerQ(html) {
-    var key = html.indexOf('var Q =');
-    if (key < 0) key = html.indexOf('var Q=');
-    if (key < 0) return null;
-    var objStart = html.indexOf('{', key);
-    if (objStart < 0) return null;
-    var json = balanced(html, objStart);
-    if (!json) return null;
-    try {
-      return JSON.parse(json);
-    } catch (e) {
-      return null;
     }
+    return urls;
   }
 
-  function playerApiBase(embedUrl, html) {
-    var origin = originOf(embedUrl);
-    var baseHref = ((html.match(/<base[^>]+href=["']([^"']+)["']/i) || [])[1] || '').trim();
-    if (baseHref) {
-      try {
-        return new URL(baseHref, origin + '/').toString().replace(/\/?$/, '/');
-      } catch (e) {}
-    }
-    if (/vidsrc\.buzz/i.test(origin)) return origin + '/pl/';
-    return origin + '/';
-  }
-
-  function followPlayer(embedUrl) {
-    var origin = originOf(embedUrl);
-    return ctx
-      .fetch(embedUrl, {
-        headers: Object.assign({}, headers, { Referer: embedBase + '/', Origin: origin }),
-      })
-      .then(function (r) {
-        return r.text().then(function (html) {
-          var Q = parsePlayerQ(html);
-          var servers =
-            Q && Q.ssr && Array.isArray(Q.ssr.servers) ? Q.ssr.servers : [];
-          if (!Q || !servers.length) return [];
-          var apiBase = playerApiBase(embedUrl, html);
-          var token = Q.t || '';
-          var labelPrefix = /videm\.xyz/i.test(origin) ? '2embed Videm' : '2embed VidSrc';
-          var tasks = servers.map(function (server) {
-            if (!server || !server.ref) return Promise.resolve(null);
-            var playUrl =
-              apiBase +
-              'api.php?a=play&ref=' +
-              encodeURIComponent(server.ref) +
-              '&t=' +
-              encodeURIComponent(token);
-            return ctx
-              .fetch(playUrl, {
-                headers: {
-                  'User-Agent': ua,
-                  Referer: embedUrl,
-                  Origin: origin,
-                  Accept: 'application/json,*/*',
-                },
-              })
-              .then(function (pr) {
-                return pr.json();
-              })
-              .then(function (j) {
-                if (!j || !j.url) return null;
-                var streamUrl = absUrl(String(j.url), origin + '/');
-                if (!streamUrl) return null;
-                if (/cap\.php/i.test(streamUrl)) return null;
-                if (/\/video\/error|\/error\b/i.test(streamUrl)) return null;
-                var chip = String(server.name || 'Server').replace(/^Server\s+/i, '');
-                return {
-                  url: streamUrl,
-                  name: labelPrefix + ' · ' + chip,
-                  headers: { 'User-Agent': ua, Referer: origin + '/', Origin: origin },
-                };
-              })
-              .catch(function () {
-                return null;
-              });
+  function resolvePlayer(playerUrl) {
+    var finalUrl = mapPlayer(playerUrl);
+    var playerRef = originOf(finalUrl) + '/';
+    return getText(finalUrl, { Referer: origin + '/' })
+      .then(function (res) {
+        var page = res.url || finalUrl;
+        var urls = streamUrlsFromHtml(res.text, page);
+        if (urls.length) {
+          return urls.map(function (u) {
+            return row(u, label, playerRef);
           });
-          return Promise.all(tasks).then(function (parts) {
-            return rankRows(parts.filter(Boolean));
-          });
+        }
+        if (typeof ctx.hop !== 'function') return [];
+        return ctx.hop(finalUrl).then(function (hopped) {
+          return hopped && hopped.length ? hopped : [];
         });
       })
       .catch(function () {
@@ -370,86 +192,308 @@ function extract(ctx) {
       });
   }
 
-  function embedPath(imdbId) {
-    if (mediaType === 'movie') return '/embed/' + (imdbId || tmdbId);
-    return '/embedtv/' + tmdbId + '&s=' + season + '&e=' + episode;
+  function isJunkFrame(u) {
+    return /youtube\.com|llvpn\.|googletag|disable-devtool|cdnjs\.|jsdelivr|acscdn|histats|cloudflareinsights|accountut\.com|doubleclick|histats\.com/i.test(
+      String(u || '')
+    );
   }
 
-  var imdbP =
-    mediaType === 'movie'
-      ? getJson(api + '/movie?tmdb_id=' + tmdbId)
-          .then(function (d) {
-            return (d && d.imdb_id) || ctx.imdbId || '';
+  function followIframes(pageUrl, html, depth) {
+    depth = depth || 0;
+    if (depth > 4) return Promise.resolve([]);
+    var frames = [];
+    String(html || '').replace(
+      /(?:src|data-src)=["']([^"']+)["']/gi,
+      function (_, s) {
+        var u = absUrl(s, pageUrl);
+        if (u && /^https?:/i.test(u) && !isJunkFrame(u)) {
+          frames.push(u);
+        }
+        return _;
+      }
+    );
+    if (!frames.length) {
+      var direct = streamUrlsFromHtml(html, pageUrl);
+      if (direct.length) {
+        return Promise.resolve(
+          direct.map(function (u) {
+            return row(u, label);
+          })
+        );
+      }
+      return resolvePlayer(pageUrl);
+    }
+    return Promise.all(
+      frames.slice(0, 6).map(function (frame) {
+        return getText(frame, { Referer: pageUrl })
+          .then(function (res) {
+            var urls = streamUrlsFromHtml(res.text, res.url || frame);
+            if (urls.length) {
+              return urls.map(function (u) {
+                return row(u, label);
+              });
+            }
+            return followIframes(res.url || frame, res.text, depth + 1);
           })
           .catch(function () {
-            return ctx.imdbId || '';
-          })
-      : Promise.resolve(ctx.imdbId || '');
+            return resolvePlayer(frame);
+          });
+      })
+    ).then(function (groups) {
+      return [].concat.apply([], groups);
+    });
+  }
 
-  return imdbP
-    .then(function (imdb) {
-      return getText(embedBase + embedPath(imdb));
-    })
-    .then(function (html) {
-      var servers = parseServers(html);
-      if (!servers.length) {
-        ctx.error('multiembed: no embed servers');
+  function movieAlt() {
+    var altUrl = origin + '/altserver/' + tmdbId;
+    return getText(altUrl).then(function (res) {
+      var ds = (res.text.match(/data-src=["']([^"']+)["']/i) || [])[1];
+      if (!ds) {
+        ctx.error('multiembed: movie altserver missing data-src');
         return [];
       }
-      // Collect every listed server (and nested player chips) — do not stop at first hit.
-      var order = ['swish', 'buzz', 'videm', 'xps', 'vesy', 'vcr'];
-      var seenType = {};
-      var tasks = [];
-      order.forEach(function (type) {
-        servers.forEach(function (server) {
-          if (server.type !== type || seenType[type]) return;
-          seenType[type] = true;
-          var finalUrl = resolveSrc(server);
-          var job;
-          if (type === 'xps') job = followXps(finalUrl);
-          else if (type === 'swish') job = followSwish(finalUrl);
-          else if (type === 'buzz' || type === 'videm') job = followPlayer(finalUrl);
-          else if (type === 'vcr') {
-            job = ctx.hop(finalUrl).then(function (rows) {
-              return rows && rows.length ? rows : [];
-            });
-          } else {
-            job = getText(finalUrl, { Referer: 'https://streamsrcs.2embed.cc/' })
-              .then(function (playerHtml) {
-                var urls = playerHtml.match(/https?:\/\/[^"'\s]+\.m3u8[^"'\s]*/g) || [];
-                var rows = urls.map(function (u) {
-                  return {
-                    url: u,
-                    name: '2embed ' + type,
-                    headers: { 'User-Agent': ua, Referer: finalUrl },
-                  };
+      var vp = absUrl(ds.replace(/&amp;/g, '&'), res.url || altUrl);
+      return headLocation(vp, { Referer: altUrl }).then(function (redir) {
+        var player = redir.location || '';
+        if (!player) {
+          return getText(vp, { Referer: altUrl }).then(function (body) {
+            var loc =
+              (body.text.match(/https?:\/\/(?:dhcplay|hanerix)\.com\/e\/[A-Za-z0-9]+[^"'\s]*/i) ||
+                [])[0] || '';
+            if (loc) return resolvePlayer(loc);
+            if (/dhcplay|hanerix/i.test(body.url || '')) return resolvePlayer(body.url);
+            return followIframes(body.url || vp, body.text, 0);
+          });
+        }
+        return resolvePlayer(player);
+      });
+    });
+  }
+
+  function parseNontongoServers(html) {
+    var servers = [];
+    var key = html.indexOf('const cfg =');
+    if (key < 0) key = html.indexOf('const cfg=');
+    if (key >= 0) {
+      var start = html.indexOf('{', key);
+      if (start >= 0) {
+        var depth = 0;
+        var inStr = false;
+        var esc = false;
+        for (var i = start; i < html.length; i++) {
+          var ch = html.charAt(i);
+          if (inStr) {
+            if (esc) esc = false;
+            else if (ch === '\\') esc = true;
+            else if (ch === '"') inStr = false;
+            continue;
+          }
+          if (ch === '"') {
+            inStr = true;
+            continue;
+          }
+          if (ch === '{') depth++;
+          else if (ch === '}') {
+            depth--;
+            if (depth === 0) {
+              try {
+                var cfgObj = JSON.parse(html.slice(start, i + 1));
+                (cfgObj.servers || []).forEach(function (s) {
+                  if (s && s.url) servers.push({ name: s.name || '', url: s.url });
                 });
-                if (rows.length) return rows;
-                return ctx.hop(finalUrl);
+              } catch (e) {}
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (!servers.length) {
+      (html.match(/https?:\/\/nontongo\.win\/watch\/[A-Za-z0-9_-]+/g) || []).forEach(function (u) {
+        if (!servers.some(function (s) { return s.url === u; })) servers.push({ name: '', url: u });
+      });
+    }
+    return servers;
+  }
+
+  function tvAlt() {
+    var altUrl =
+      origin +
+      '/altserver/playertv.php?id=' +
+      encodeURIComponent(tmdbId) +
+      '&season=' +
+      encodeURIComponent(season) +
+      '&episode=' +
+      encodeURIComponent(episode);
+    return getText(altUrl).then(function (res) {
+      var html = res.text || '';
+      var direct =
+        (html.match(
+          /src=["'](https?:\/\/(?:hanerix|dhcplay)\.com\/+e\/[^"']+)["']/i
+        ) || [])[1] ||
+        (html.match(/https?:\/\/(?:hanerix|dhcplay)\.com\/+e\/[A-Za-z0-9]+[^"'\s]*/i) ||
+          [])[0] ||
+        '';
+      if (direct) {
+        return resolvePlayer(direct.replace(/\.com\/\/+e\//i, '.com/e/'));
+      }
+      var nt =
+        (html.match(/src=["'](https?:\/\/nontongo\.win\/embed\/[^"']+)["']/i) || [])[1] ||
+        (html.match(/https?:\/\/nontongo\.win\/embed\/[^"'\s]+/i) || [])[0] ||
+        '';
+      if (!nt) {
+        ctx.error('multiembed: tv altserver missing player embed');
+        return [];
+      }
+      return getText(nt, { Referer: altUrl }).then(function (embed) {
+        var servers = parseNontongoServers(embed.text);
+        if (!servers.length) return followIframes(embed.url || nt, embed.text, 0);
+        return Promise.all(
+          servers.slice(0, 4).map(function (server) {
+            return getText(server.url, { Referer: nt })
+              .then(function (watch) {
+                return followIframes(watch.url || server.url, watch.text, 0);
               })
               .catch(function () {
                 return [];
               });
-          }
-          tasks.push(
-            Promise.resolve(job).catch(function () {
-              return [];
-            })
-          );
+          })
+        ).then(function (groups) {
+          return [].concat.apply([], groups);
         });
       });
-      return Promise.all(tasks).then(function (groups) {
-        var seen = {};
-        var out = [];
-        rankRows([].concat.apply([], groups)).forEach(function (r) {
-          if (!r || !r.url || seen[r.url] || isDeadCdn(r.url)) return;
-          seen[r.url] = true;
-          out.push(r);
+    });
+  }
+
+  // TV alt lands on nontongo → vidnest.fun; pull a few vidnest API servers directly.
+  function vidnestFallback() {
+    var api = 'https://new.vidnest.fun';
+    var alphabet =
+      'RB0fpH8ZEyVLkv7c2i6MAJ5u3IKFDxlS1NTsnGaqmXYdUrtzjwObCgQP94hoeW+/=';
+    var index = {};
+    for (var i = 0; i < alphabet.length; i++) index[alphabet[i]] = i;
+    var paths = isMovie
+      ? ['allmovies/movie/' + tmdbId, 'nextgencloudfabric/movie/' + tmdbId]
+      : [
+          'allmovies/tv/' + tmdbId + '/' + season + '/' + episode,
+          'nextgencloudfabric/tv/' + tmdbId + '/' + season + '/' + episode,
+          'rogflix/tv/' + tmdbId + '/' + season + '/' + episode,
+        ];
+    var hdrs = {
+      'User-Agent': ua,
+      Accept: 'application/json, text/plain, */*',
+      Origin: 'https://vidnest.fun',
+      Referer: 'https://vidnest.fun/',
+    };
+
+    function decrypt(data) {
+      var out = [];
+      for (var t = 0; t < data.length; t += 4) {
+        var chunk = data.substring(t, Math.min(t + 4, data.length));
+        while (chunk.length < 4) chunk += '=';
+        var l = [0, 1, 2, 3].map(function (e) {
+          return index[chunk[e]] == null ? 64 : index[chunk[e]];
         });
-        if (!out.length) ctx.error('multiembed: servers did not resolve');
-        ctx.log('multiembed: servers=' + servers.length + ' streams=' + out.length);
-        return out;
+        out.push((l[0] << 2) | (l[1] >> 4));
+        if (l[2] !== 64) out.push(((l[1] & 15) << 4) | (l[2] >> 2));
+        if (l[3] !== 64) out.push(((l[2] & 3) << 6) | l[3]);
+      }
+      var s = '';
+      for (var j = 0; j < out.length; j++) s += String.fromCharCode(out[j]);
+      try {
+        return decodeURIComponent(escape(s));
+      } catch (e) {
+        return s;
+      }
+    }
+
+    function decodeBody(body) {
+      try {
+        var map = JSON.parse(body);
+        if (map && map.encrypted === true && map.data) {
+          return JSON.parse(decrypt(String(map.data)));
+        }
+        return map;
+      } catch (e) {
+        return null;
+      }
+    }
+
+    function emit(json) {
+      var rows = [];
+      function push(u) {
+        if (!u || !/^https?:/i.test(u)) return;
+        rows.push(row(u, label + ' · Nest', 'https://vidnest.fun/'));
+      }
+      if (typeof json.url === 'string') push(json.url);
+      (Array.isArray(json.url) ? json.url : []).forEach(function (r) {
+        push(r && (r.link || r.url));
       });
+      (json.streams || []).forEach(function (r) {
+        push(r && r.url);
+      });
+      (json.sources || []).forEach(function (r) {
+        push(r && (r.file || r.url));
+      });
+      return rows;
+    }
+
+    return Promise.all(
+      paths.map(function (path) {
+        return ctx
+          .fetch(api + '/' + path, { headers: hdrs })
+          .then(function (r) {
+            return r.ok ? r.text() : '';
+          })
+          .then(function (body) {
+            var json = body ? decodeBody(body) : null;
+            return json ? emit(json) : [];
+          })
+          .catch(function () {
+            return [];
+          });
+      })
+    ).then(function (groups) {
+      return [].concat.apply([], groups);
+    });
+  }
+
+  ctx.log('start tmdb=' + tmdbId + ' type=' + (isMovie ? 'movie' : 'tv'));
+
+  var primary = isMovie ? movieAlt() : tvAlt();
+  return Promise.all([
+    primary.catch(function () {
+      return [];
+    }),
+    vidnestFallback().catch(function () {
+      return [];
+    }),
+  ])
+    .then(function (groups) {
+      var seen = {};
+      var out = [];
+      [].concat.apply([], groups).forEach(function (r) {
+        if (!r || !r.url || seen[r.url]) return;
+        if (/\.vtt(\?|$)/i.test(r.url)) return;
+        seen[r.url] = true;
+        if (!r.name) r.name = label;
+        out.push(r);
+      });
+      out.sort(function (a, b) {
+        function rank(u) {
+          u = String((u && u.url) || '');
+          // Prefer edge HLS; hanerix /stream/ is sometimes an ad ladder.
+          if (/premilkyway\.|mentalhealthfocus\.|supplychainhub\.|mediaexpressionhub\./i.test(u) && /\.m3u8(\?|$)/i.test(u))
+            return 0;
+          if (/\.m3u8(\?|$)/i.test(u) && !/hanerix\.com\/stream\//i.test(u)) return 1;
+          if (/hanerix\.com\/stream\//i.test(u)) return 2;
+          return 3;
+        }
+        return rank(a) - rank(b);
+      });
+      if (!out.length) ctx.error('multiembed: no playable streams');
+      ctx.log('multiembed: streams=' + out.length);
+      return out;
     })
     .catch(function (e) {
       ctx.error(e && e.message ? e.message : e);

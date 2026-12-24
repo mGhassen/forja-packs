@@ -2,7 +2,8 @@ var SPECS = {
   "api": "https://vidlink.pro/api/b",
   "enc": "https://enc-dec.app/api",
   "origin": "https://vidlink.pro",
-  "proxy": "https://noon.mooncase.online/",
+  // Live player mwVault proxy (site JS default). Old noon.mooncase.online 403s.
+  "proxy": "https://surge.flooderrr.store/",
   "tmdbKey": "68e094699525b18a70bab2f86b1fa706"
 };
 
@@ -176,8 +177,16 @@ function extract(ctx) {
 
   function headersForUrl(url, upstream) {
     var host = String(url || '').toLowerCase();
+    if (host.indexOf('flooderrr.store') >= 0 && String(url || '').indexOf('/sacdn/') >= 0) {
+      return {
+        'User-Agent': headers['User-Agent'],
+        Referer: headers.Referer,
+        Origin: headers.Origin,
+      };
+    }
     if (
       host.indexOf('mooncase.online') >= 0 ||
+      host.indexOf('flooderrr.store') >= 0 ||
       host.indexOf('suubmon.store') >= 0 ||
       host.indexOf('hakunaymatata.com') >= 0
     ) {
@@ -209,7 +218,11 @@ function extract(ctx) {
     var out = [];
     var playlists = [];
     var stream = data.stream;
-    var subs = forjaCaptionsToSubtitles(stream && stream.captions, 'VidLink');
+    // Prelude `_subtitles.js` — if missing, still return streams (don't throw empty).
+    var subs =
+      typeof forjaCaptionsToSubtitles === 'function'
+        ? forjaCaptionsToSubtitles(stream && stream.captions, 'VidLink')
+        : [];
     function push(url, quality, upstream, needsProxy) {
       if (!url) return;
       var hdrs = headersForUrl(url, upstream);
@@ -230,9 +243,38 @@ function extract(ctx) {
       (stream && stream.deliveryType === 'dash') ||
       (playlistUrl && String(playlistUrl).indexOf('.mpd') >= 0);
     if (isDash && playlistUrl) {
-      // Native player sends CloudFront cookies; mooncase /mp is a browser CORS
-      // shim and 428s these MovieBox progressive URLs.
-      push(playlistUrl, 'Auto', stream.playlistHeaders || {}, false);
+      // Live player: `{proxy}/sacdn{path}?host={cdn}&sc={b64url(cookie)}`.
+      var dashUrl = playlistUrl;
+      var dashHdrs = stream.playlistHeaders || {};
+      var cookie = '';
+      for (var ck in dashHdrs) {
+        if (Object.prototype.hasOwnProperty.call(dashHdrs, ck) && String(ck).toLowerCase() === 'cookie') {
+          cookie = String(dashHdrs[ck] || '');
+        }
+      }
+      if (stream.requiresProxy === true && cookie && typeof btoa === 'function') {
+        var parsed = parseHttpUrl(playlistUrl);
+        if (parsed) {
+          var sc = btoa(cookie).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+          var q = parsed.search ? parsed.search + '&' : '';
+          dashUrl =
+            MWVAULT_PROXY.replace(/\/?$/, '/') +
+            'sacdn' +
+            parsed.pathname +
+            '?' +
+            q +
+            'host=' +
+            encodeURIComponent(parsed.origin) +
+            '&sc=' +
+            encodeURIComponent(sc);
+          dashHdrs = {
+            'User-Agent': headers['User-Agent'],
+            Referer: origin + '/',
+            Origin: origin,
+          };
+        }
+      }
+      push(dashUrl, 'Auto', dashHdrs, false);
       return Promise.resolve(out);
     }
     if (stream && stream.qualities) {

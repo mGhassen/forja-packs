@@ -86,5 +86,18 @@ function extract(ctx) {
     })
     .catch(function () {
       return [];
+    })
+    .then(function (rows) {
+      if (rows && rows.length) return rows;
+      if (typeof ctx.browserSniff !== 'function') return [];
+      return ctx.browserSniff(url, { timeoutMs: 18000 }).then(function (sn) {
+        return ((sn && sn.urls) || [])
+          .filter(function (u) {
+            return u && /\.m3u8|\.mp4/i.test(u);
+          })
+          .map(function (u) {
+            return row(u, { name: 'Byse' });
+          });
+      });
     });
 }

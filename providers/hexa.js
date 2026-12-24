@@ -1,18 +1,20 @@
 var SPECS = {
-  "origin": "https://hexa.su",
-  "api": "https://theemoviedb.hexa.su",
-  "enc": "https://enc-dec.app/api",
-  "fingerprint": "e9136c41504646444"
+  origin: 'https://flixer.gd',
+  api: 'https://plsdontscrapemelove.flixer.gd',
+  enc: 'https://enc-dec.app/api',
+  fingerprint: 'b4f8a1fc72e8O5d63',
 };
 
 function extract(ctx) {
   var cfg = Object.assign({}, SPECS, ctx.config || {});
-  var origin = cfg.origin;
-  var api = cfg.api.replace(/\/$/, '');
-  var enc = cfg.enc;
+  var origin = String(cfg.origin || SPECS.origin).replace(/\/$/, '');
+  var api = String(cfg.api || SPECS.api).replace(/\/$/, '');
+  var enc = String(cfg.enc || SPECS.enc).replace(/\/$/, '');
   var ua =
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36';
-  var tmdbId = String(ctx.tmdbId);
+  var tmdbId = String(ctx.tmdbId || '').trim();
+  if (!tmdbId) return Promise.resolve([]);
+
   var path =
     ctx.type === 'movie'
       ? '/api/tmdb/movie/' + tmdbId + '/images'
@@ -23,6 +25,7 @@ function extract(ctx) {
         '/episode/' +
         (ctx.episode || 1) +
         '/images';
+
   var CryptoJS = ctx.crypto;
   var key = '';
   try {
@@ -40,11 +43,13 @@ function extract(ctx) {
     }
     key = hex;
   }
+
   var apiHeaders = {
     'User-Agent': ua,
     Referer: origin + '/',
+    Origin: origin,
     Accept: 'text/plain',
-    'X-Fingerprint-Lite': cfg.fingerprint,
+    'X-Fingerprint-Lite': cfg.fingerprint || SPECS.fingerprint,
     'X-Api-Key': key,
   };
 
@@ -57,20 +62,24 @@ function extract(ctx) {
     return {
       'User-Agent': ua,
       Referer: extraReferer || origin + '/',
+      Origin: origin,
     };
   }
 
   function isDirectStream(url) {
     return (
       /\.m3u8|\.mp4|\.mpd/i.test(url) ||
-      /\/playlist\/|\/hls\/|master\.txt/i.test(url)
+      /\/playlist\/|\/hls\/|master\.txt|\/proxy\?data=/i.test(url)
     );
   }
 
   function walk(o, urls) {
     if (!o) return;
     if (typeof o === 'string' && /^https?:/i.test(o)) urls.push(o);
-    else if (Array.isArray(o)) o.forEach(function (e) { walk(e, urls); });
+    else if (Array.isArray(o))
+      o.forEach(function (e) {
+        walk(e, urls);
+      });
     else if (typeof o === 'object') {
       ['url', 'file', 'src', 'stream', 'link', 'sources'].forEach(function (k) {
         if (o[k]) walk(o[k], urls);
@@ -100,10 +109,7 @@ function extract(ctx) {
               quality: s.quality || '',
               headers: hdrs,
             };
-            var subs = forjaCaptionsToSubtitles(
-              s.captions || s.subtitles,
-              'Hexa',
-            );
+            var subs = forjaCaptionsToSubtitles(s.captions || s.subtitles, 'Hexa');
             if (!subs.length) subs = payloadSubs;
             if (subs.length) row.subtitles = subs;
             return row;
@@ -130,29 +136,15 @@ function extract(ctx) {
     });
   }
 
+  // Cap/enc-hexa is dead with hexa.su; Flixer serves ciphertext with fingerprint only.
   return ctx
-    .fetch(enc + '/enc-hexa', { headers: { 'User-Agent': ua } })
+    .fetch(api + path, { headers: apiHeaders })
     .then(function (r) {
-      return r.json();
-    })
-    .then(function (j) {
-      var token = (validate(j) || {}).token;
-      if (!token) {
-        var detail =
-          (j && (j.error || j.hint || j.result)) ||
-          (j && j.status != null ? 'status ' + j.status : 'no token');
-        ctx.error('hexa: enc-hexa failed (' + detail + ')');
-        // Cap token is required; stop before the images call so logs stay one-shot.
-        return Promise.reject({ __hexaSilent: true });
-      }
-      apiHeaders['X-Cap-Token'] = token;
-      return ctx.fetch(api + path, { headers: apiHeaders }).then(function (r) {
-        return r.text();
-      });
+      return r.text();
     })
     .then(function (encrypted) {
       var text = (encrypted || '').trim();
-      if (!text || /^</.test(text)) {
+      if (!text || /^</.test(text) || /^\{/.test(text)) {
         ctx.error('hexa: empty or blocked api response');
         return [];
       }
@@ -182,7 +174,6 @@ function extract(ctx) {
         });
     })
     .catch(function (e) {
-      if (e && e.__hexaSilent) return [];
       ctx.error(e && e.message ? e.message : e);
       return [];
     });

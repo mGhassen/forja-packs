@@ -17,7 +17,11 @@ function extract(ctx) {
   }
 
   function fetchText(url) {
-    return ctx.fetch(url, { headers: hdrs() }).then(function (r) { return r.text(); });
+    return ctx.fetch(url, { headers: hdrs() }).then(function (r) { return r.text(); }).then(function (html) {
+      if (html && html.length > 400 && !/just a moment|challenge-platform/i.test(html)) return html;
+      if (typeof ctx.browserFetch !== 'function') return html || '';
+      return ctx.browserFetch(url).then(function (br) { return br.text(); });
+    });
   }
 
   function atobCompat(s) {

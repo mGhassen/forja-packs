@@ -1,5 +1,5 @@
 var SPECS = {
-  origin: 'https://vidvault.ru',
+  origin: 'https://vidvault.to',
 };
 
 function extract(ctx) {
@@ -8,126 +8,51 @@ function extract(ctx) {
   var ua =
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
   var headers = {
+    Accept: 'application/json',
     Referer: origin + '/',
-    Origin: origin,
     'User-Agent': ua,
   };
   var isTv = ctx.type === 'tv';
-  var mediaType = isTv ? 'tv' : 'movie';
   var tmdbId = ctx.tmdbId != null && String(ctx.tmdbId).trim() ? String(ctx.tmdbId).trim() : '';
   if (!tmdbId) return Promise.resolve([]);
 
-  function getToken() {
-    return ctx
-      .fetch(origin + '/api/get-token', { headers: headers })
-      .then(function (r) {
-        if (!r.ok) return '';
-        return r.json();
-      })
-      .then(function (data) {
-        return data && data.t != null ? String(data.t) : '';
-      })
-      .catch(function () {
-        return '';
-      });
-  }
+  var path = isTv
+    ? '/api/tv/' + tmdbId + '/' + (ctx.season || 1) + '/' + (ctx.episode || 1)
+    : '/api/movie/' + tmdbId;
 
-  return getToken()
-    .then(function (token) {
-      if (!token) return [];
-      var payload = {
-        type: mediaType,
-        tmdbId: tmdbId,
-      };
-      if (isTv) {
-        payload.season = String(ctx.season || 1);
-        payload.episode = String(ctx.episode || 1);
-      }
-      return ctx
-        .fetch(origin + '/api/download-proxy', {
-          method: 'POST',
-          headers: Object.assign({}, headers, {
-            'Content-Type': 'application/json',
-            'x-request-token': token,
-          }),
-          body: JSON.stringify(payload),
-        })
-        .then(function (r) {
-          if (!r.ok) return [];
-          return r.json();
-        })
-        .then(function (data) {
-          if (!data || typeof data !== 'object') return [];
-          var out = [];
-
-          var mp4 = data.mp4Data;
-          if (mp4 && typeof mp4 === 'object') {
-            var lanName = mp4.lanName != null ? String(mp4.lanName).trim() : '';
-            var country = mp4.country != null ? String(mp4.country).trim() : '';
-            var downloads =
-              mp4.downloadInfo &&
-              mp4.downloadInfo.data &&
-              mp4.downloadInfo.data.downloads;
-            if (Array.isArray(downloads)) {
-              downloads.forEach(function (d) {
-                if (!d || typeof d !== 'object') return;
-                var dUrl = d.url != null ? String(d.url) : '';
-                if (!dUrl) return;
-                var resLabel = d.resolution != null ? String(d.resolution) : '1080';
-                var titleParts = ['VidVault', 'MP4'];
-                if (lanName) titleParts.push(lanName);
-                if (country && country !== lanName) titleParts.push(country);
-                titleParts.push(resLabel + 'p');
-                out.push({
-                  url: dUrl,
-                  name: titleParts.join(' · '),
-                  quality: resLabel + 'p',
-                  headers: headers,
-                });
-              });
-            }
-          }
-
-          var mkvFiles = data.mkvData && data.mkvData.files;
-          if (Array.isArray(mkvFiles)) {
-            mkvFiles.forEach(function (f) {
-              if (!f || typeof f !== 'object') return;
-              var fUrl = f.url != null ? String(f.url) : '';
-              if (!fUrl) return;
-              var size = f.size != null ? String(f.size) : '';
-              var label = size ? 'MKV · ' + size : 'MKV';
-              out.push({
-                url: fUrl,
-                name: 'VidVault · ' + label,
-                headers: headers,
-              });
-            });
-          }
-
-          ['mkvV2Data', 'mkvV3Data'].forEach(function (key) {
-            var mkvExtra = data[key];
-            if (!mkvExtra || typeof mkvExtra !== 'object') return;
-            var eUrl = mkvExtra.url != null ? String(mkvExtra.url) : '';
-            if (!eUrl) return;
-            var eQuality = mkvExtra.quality != null ? String(mkvExtra.quality).trim() : '';
-            var eLang = mkvExtra.language != null ? String(mkvExtra.language).trim() : '';
-            var eCountry = mkvExtra.country != null ? String(mkvExtra.country).trim() : '';
-            var eSize = mkvExtra.size != null ? String(mkvExtra.size).trim() : '';
-            var parts = ['VidVault', 'MKV'];
-            if (eLang) parts.push(eLang);
-            if (eCountry && eCountry !== eLang) parts.push(eCountry);
-            if (eQuality) parts.push(eQuality);
-            if (eSize) parts.push(eSize);
-            out.push({
-              url: eUrl,
-              name: parts.join(' · '),
-              quality: eQuality,
-              headers: headers,
-            });
-          });
-
-          return out;
+  return ctx
+    .fetch(origin + path, { headers: headers })
+    .then(function (r) {
+      if (!r.ok) return [];
+      return r.json();
+    })
+    .then(function (data) {
+      var files = data && Array.isArray(data.files) ? data.files : [];
+      var out = [];
+      files.forEach(function (f) {
+        if (!f || typeof f !== 'object') return;
+        var url = f.url != null ? String(f.url) : '';
+        if (!/^https?:\/\//i.test(url)) return;
+        var quality = f.quality != null ? String(f.quality).trim() : '';
+        var lang = f.language != null ? String(f.language).trim() : '';
+        var country = f.country != null ? String(f.country).trim() : '';
+        var size = f.size != null ? String(f.size).trim() : '';
+        var parts = ['VidVault'];
+        if (lang) parts.push(lang);
+        if (country && country !== lang) parts.push(country);
+        if (quality) parts.push(quality);
+        if (size) parts.push(size);
+        out.push({
+          url: url,
+          name: parts.join(' · '),
+          quality: quality,
+          headers: {
+            'User-Agent': ua,
+            Referer: origin + '/',
+          },
         });
+      });
+      return out;
     })
     .catch(function () {
       return [];

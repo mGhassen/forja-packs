@@ -1,22 +1,22 @@
-// Movix (movix.dog): French VF / VOSTFR aggregator keyed by TMDB id. Pack prelude: _fr_anime_embeds.js.
+// Movix: French VF / VOSTFR aggregator keyed by TMDB id. Pack prelude: _fr_anime_embeds.js.
 var SPECS = {
-  apiBase: 'https://api.movix.dog',
-  // Site mirrors all share the same API; first reachable base wins.
+  apiBase: 'https://api.movix.show',
+  // Site mirrors share the same API; first reachable base wins (live hosts first).
   apiBases: [
+    'https://api.movix.show',
+    'https://api.movix.date',
+    'https://api.movix.cloud',
     'https://api.movix.dog',
     'https://api.movix.men',
     'https://api.movix.fun',
-    'https://api.movix.show',
-    'https://api.movix.date',
     'https://api.movix.chat',
     'https://api.movix.golf',
-    'https://api.movix.cloud',
     'https://api.movix.cash',
     'https://api.movix.luxe',
   ],
   // Movix reads the live Frembed domain from this file; frembedBase is the fallback.
   frembedConfig: 'https://raw.githubusercontent.com/kingofthrone73-dotcom/frembed-config/main/config.json',
-  frembedBase: 'https://frembed.uno',
+  frembedBase: 'https://frembed.cv',
   maxEmbeds: 60,
 };
 
@@ -62,10 +62,13 @@ function extract(ctx) {
   var episode = Number(ctx.episode) || 1;
   if (!bases.length || !/^\d+$/.test(tmdb)) return Promise.resolve([]);
 
+  // CF blocks plain reqwest/HTTP1.1 on api.movix.*; chromeFetch impersonates Chrome TLS/H2.
+  var http =
+    typeof ctx.chromeFetch === 'function' ? ctx.chromeFetch.bind(ctx) : ctx.fetch.bind(ctx);
+
   // No Origin / Referer: the API only rejects those when they name a non-Movix domain.
   function getJsonOn(api, path) {
-    return ctx
-      .fetch(api + path, { headers: { 'User-Agent': MOVIX_UA, Accept: 'application/json' } })
+    return http(api + path, { headers: { 'User-Agent': MOVIX_UA, Accept: 'application/json' } })
       .then(function (r) {
         return r.ok ? r.json() : null;
       })
@@ -75,12 +78,13 @@ function extract(ctx) {
   }
 
   function pickApi(i) {
-    if (i >= bases.length) return Promise.resolve(bases[0] || '');
+    if (i >= bases.length) return Promise.resolve('');
     var api = bases[i];
-    return ctx
-      .fetch(api + '/api/tmdb/movie/550', { headers: { 'User-Agent': MOVIX_UA, Accept: 'application/json' } })
+    return http(api + '/api/tmdb/movie/550', {
+      headers: { 'User-Agent': MOVIX_UA, Accept: 'application/json' },
+    })
       .then(function (r) {
-        return r && r.status ? api : pickApi(i + 1);
+        return r && r.ok ? api : pickApi(i + 1);
       })
       .catch(function () {
         return pickApi(i + 1);
@@ -115,30 +119,45 @@ function extract(ctx) {
 
     var direct = [];
 
-    var jobs = [
-      // Pulse / SwiftFlux HLS master.
-      getJson(
-        isTv
-          ? '/api/purstream/tv/' + tmdb + '/stream?season=' + season + '&episode=' + episode
-          : '/api/purstream/movie/' + tmdb + '/stream',
-      ).then(function (d) {
-        var sources = d && Array.isArray(d.sources) ? d.sources : [];
-        sources.forEach(function (s) {
-          var url = s && s.url ? String(s.url) : '';
-          if (!/^https?:\/\//i.test(url)) return;
-          var label = String(s.name || '');
-          var quality = (label.match(/\b(2160p|4K|1080p|720p|480p)\b/i) || [])[1] || '';
-          direct.push({
-            url: url,
-            name: 'Movix · Pulse',
-            title: 'MULTI' + (quality ? ' · ' + quality : ''),
-            quality: quality,
-            language: 'French',
-            headers: { 'User-Agent': MOVIX_UA },
-          });
-        });
-      }),
+    function dedupeRows(rows) {
+      var seen = {};
+      return (rows || []).filter(function (r) {
+        if (!r || !r.url || seen[r.url]) return false;
+        seen[r.url] = true;
+        return true;
+      });
+    }
 
+    function pulseRows(d) {
+      var out = [];
+      var sources = d && Array.isArray(d.sources) ? d.sources : [];
+      sources.forEach(function (s) {
+        var url = s && s.url ? String(s.url) : '';
+        if (!/^https?:\/\//i.test(url)) return;
+        var label = String(s.name || '');
+        var quality = (label.match(/\b(2160p|4K|1080p|720p|480p)\b/i) || [])[1] || '';
+        out.push({
+          url: url,
+          name: 'Movix · Pulse',
+          title: 'MULTI' + (quality ? ' · ' + quality : ''),
+          quality: quality,
+          language: 'French',
+          headers: { 'User-Agent': MOVIX_UA },
+        });
+      });
+      return out;
+    }
+
+    // Pulse HLS first — native m3u8, no hop resolve. Avoids 25s timeouts on embed farms.
+    var pulsePath = isTv
+      ? '/api/purstream/tv/' + tmdb + '/stream?season=' + season + '&episode=' + episode
+      : '/api/purstream/movie/' + tmdb + '/stream';
+
+    return getJson(pulsePath).then(function (pulseData) {
+      var pulse = pulseRows(pulseData);
+      if (pulse.length) return dedupeRows(pulse);
+
+    var jobs = [
       getJson(isTv ? '/api/fstream/tv/' + tmdb + '/season/' + season : '/api/fstream/movie/' + tmdb).then(
         function (d) {
           if (!d || !d.success) return;
@@ -241,11 +260,10 @@ function extract(ctx) {
 
     function unwrapEmbed(e) {
       if (!MOVIX_UNWRAP_HOSTS.test(frAnimeHost(e.url))) return Promise.resolve(e);
-      return ctx
-        .fetch(e.url, {
-          headers: { 'User-Agent': MOVIX_UA, Referer: e.referer || api + '/', Accept: 'text/html' },
-          redirect: 'follow',
-        })
+      return http(e.url, {
+        headers: { 'User-Agent': MOVIX_UA, Referer: e.referer || api + '/', Accept: 'text/html' },
+        redirect: 'follow',
+      })
         .then(function (r) {
           var finalUrl = String((r && r.url) || '').trim() || e.url;
           if (!/^https?:\/\//i.test(finalUrl)) return null;
@@ -288,23 +306,24 @@ function extract(ctx) {
         });
       })
       .then(function (groups) {
-        var seen = {};
-        return direct.concat([].concat.apply([], groups)).filter(function (r) {
-          if (!r || !r.url || seen[r.url]) return false;
-          seen[r.url] = true;
-          return true;
-        });
+        return dedupeRows(direct.concat([].concat.apply([], groups)));
       })
       .catch(function () {
-        return direct;
+        return dedupeRows(direct);
       });
+    });
   });
+}
+
+function movixHttp(ctx) {
+  return typeof ctx.chromeFetch === 'function' ? ctx.chromeFetch.bind(ctx) : ctx.fetch.bind(ctx);
 }
 
 function movixFrembedFollow(ctx, base, path, lang, addEmbed, direct) {
   var url = /^https?:/i.test(path) ? path : base + path;
-  return ctx
-    .fetch(url, { headers: { 'User-Agent': MOVIX_UA, Referer: base + '/', Accept: 'text/html,application/json' } })
+  return movixHttp(ctx)(url, {
+    headers: { 'User-Agent': MOVIX_UA, Referer: base + '/', Accept: 'text/html,application/json' },
+  })
     .then(function (r) {
       var embed = String((r && r.url) || url);
       return r.text().then(function (body) {
@@ -372,8 +391,7 @@ function movixFrembedClassic(ctx, base, tmdb, isTv, season, episode, addEmbed, d
     ? base + '/api/series?id=' + tmdb + '&sa=' + season + '&epi=' + episode + '&idType=tmdb'
     : base + '/api/films?id=' + tmdb + '&idType=tmdb';
   var referer = base + (isTv ? '/series?id=' + tmdb : '/films?id=' + tmdb);
-  return ctx
-    .fetch(page, { headers: Object.assign({ Referer: referer }, headers) })
+  return movixHttp(ctx)(page, { headers: Object.assign({ Referer: referer }, headers) })
     .then(function (r) {
       return r.ok ? r.json() : null;
     })
@@ -411,8 +429,7 @@ function movixFrembedPublic(ctx, base, tmdb, isTv, season, episode, addEmbed, di
     ? base + '/api/serie.php?id=' + tmdb + '&sa=' + season + '&epi=' + episode
     : base + '/api/film.php?id=' + tmdb;
 
-  return ctx
-    .fetch(pub, { headers: headers })
+  return movixHttp(ctx)(pub, { headers: headers })
     .then(function (r) {
       return r.ok ? r.json() : null;
     })
@@ -442,13 +459,12 @@ function movixFrembed(ctx, cfg, tmdb, isTv, season, episode, addEmbed, direct) {
   var headers = { 'User-Agent': MOVIX_UA, Accept: 'application/json' };
   var fallback = String(cfg.frembedBase || '').replace(/\/$/, '');
   var baseJob = cfg.frembedConfig
-    ? ctx
-        .fetch(cfg.frembedConfig, { headers: headers })
+    ? movixHttp(ctx)(cfg.frembedConfig, { headers: headers })
         .then(function (r) {
           return r.ok ? r.json() : null;
         })
         .then(function (c) {
-          return String((c && (c.backup || c.main)) || fallback).replace(/\/$/, '');
+          return String((c && (c.main || c.backup)) || fallback).replace(/\/$/, '');
         })
         .catch(function () {
           return fallback;

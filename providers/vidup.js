@@ -33,6 +33,36 @@ function extract(ctx) {
     return j.result;
   }
 
+  function sniffPlayable() {
+    if (typeof ctx.browserSniff !== 'function') return Promise.resolve([]);
+    ctx.log('vidup sniff ' + page);
+    return ctx.browserSniff(page, { timeoutMs: 28000 }).then(function (payload) {
+      var urls = (payload && payload.urls) || [];
+      var cookie = payload && payload.cookie ? String(payload.cookie) : '';
+      var hdrs = {
+        'User-Agent': ua,
+        Referer: origin + '/',
+        Origin: origin,
+      };
+      if (cookie) hdrs.Cookie = cookie;
+      var seen = {};
+      var out = [];
+      urls.forEach(function (u) {
+        u = String(u || '');
+        if (!/\.m3u8(\?|$)/i.test(u) || seen[u]) return;
+        if (!/master\.m3u8/i.test(u) && /index-s\d+p/i.test(u)) return;
+        seen[u] = 1;
+        out.push({
+          url: u,
+          name: 'VidUp',
+          headers: hdrs,
+        });
+      });
+      ctx.log('vidup sniff streams=' + out.length);
+      return out;
+    });
+  }
+
   ctx.log('start tmdb=' + tmdbId + ' type=' + (ctx.type === 'movie' ? 'movie' : 'tv'));
 
   return ctx
@@ -50,20 +80,45 @@ function extract(ctx) {
       var text = (html.match(/\\"(?:en|token)\\":\\"([^\\"]+)\\"/) || [])[1];
       if (!text) {
         ctx.error('vidup: page token missing');
-        return [];
+        return sniffPlayable();
       }
       return ctx
-        .fetch(enc + '/enc-vidup?text=' + encodeURIComponent(text), {
+        .fetch(enc + '/enc-vidup?text=' + encodeURIComponent(text) + '&stage=1', {
           headers: { 'User-Agent': ua, Accept: 'application/json' },
         })
         .then(function (r) {
           return r.json();
         })
         .then(function (j) {
+          var s1 = validate(j);
+          if (!s1 || !s1.stage1) {
+            ctx.error('vidup: enc-vidup stage 1 failed');
+            return sniffPlayable();
+          }
+          return ctx
+            .fetch(s1.stage1, {
+              method: 'POST',
+              headers: Object.assign({}, apiHeaders, { 'X-CSRF-Token': s1.token || '' }),
+            })
+            .then(function (r) {
+              return r.text();
+            })
+            .then(function (t1) {
+              return ctx.fetch(enc + '/enc-vidup?text=' + encodeURIComponent(t1) + '&stage=2', {
+                headers: { 'User-Agent': ua, Accept: 'application/json' },
+              });
+            })
+            .then(function (r) {
+              return r.json();
+            });
+        })
+        .then(function (j) {
+          if (!j) return sniffPlayable();
+          if (Array.isArray(j)) return j;
           var parts = validate(j);
           if (!parts || !parts.servers || !parts.stream) {
-            ctx.error('vidup: enc-vidup failed');
-            return [];
+            ctx.error('vidup: enc-vidup stage 2 failed');
+            return sniffPlayable();
           }
           var hdrs = Object.assign({}, apiHeaders, { 'X-CSRF-Token': parts.token || '' });
           return ctx
@@ -137,8 +192,8 @@ function extract(ctx) {
                   return Promise.all(tasks).then(function (rows) {
                     var out = rows.filter(Boolean);
                     ctx.log('streams=' + out.length);
-                    if (!out.length) ctx.error('vidup: no playable streams');
-                    return out;
+                    if (out.length) return out;
+                    return sniffPlayable();
                   });
                 });
             });
@@ -146,6 +201,6 @@ function extract(ctx) {
     })
     .catch(function (e) {
       ctx.error(e && e.message ? e.message : e);
-      return [];
+      return sniffPlayable();
     });
 }

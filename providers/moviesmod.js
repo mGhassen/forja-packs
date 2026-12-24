@@ -1,5 +1,5 @@
 var SPECS = {
-  "base": "https://moviesmod.ai.in",
+  "base": "https://moviesmod.free",
   "domainsUrl": "https://raw.githubusercontent.com/mGhassen/forja-packs/main/domains.json",
   "tmdbKey": "1865f43a0549ca50d341dd9ab8b29f49"
 };
@@ -12,15 +12,27 @@ function extract(ctx) {
   var ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
   var hdrs = { 'User-Agent': ua, Accept: 'text/html,application/xhtml+xml,*/*', 'Accept-Language': 'en-US,en;q=0.9', Connection: 'keep-alive' };
   var isTv = ctx.type !== 'movie';
+  // Catalog hosts sit behind Cloudflare Turnstile-ish gates — prefer Chrome TLS.
+  var http =
+    typeof ctx.chromeFetch === 'function' ? ctx.chromeFetch.bind(ctx) : ctx.fetch.bind(ctx);
 
   function fetchText(url, extra) {
-    return ctx.fetch(url, { headers: Object.assign({}, hdrs, extra || {}) }).then(function (r) { return r.text(); });
+    return http(url, { headers: Object.assign({}, hdrs, extra || {}) }).then(function (r) { return r.text(); });
+  }
+
+  function normalizeBase(url) {
+    var u = String(url || fallback || '').replace(/\/$/, '');
+    // Stale catalog hosts (CF park / dead) — live site is moviesmod.free (modlist.in).
+    if (/moviesmod\.(ai\.in|army|cc|asia|bot)$/i.test(u.replace(/^https?:\/\//i, '').split('/')[0])) {
+      return 'https://moviesmod.free';
+    }
+    return u || 'https://moviesmod.free';
   }
 
   function latestDomain() {
-    return ctx.fetch(domainsUrl, { headers: { 'User-Agent': ua } }).then(function (r) { return r.json(); })
-      .then(function (j) { return (j && j.moviesmod) || fallback; })
-      .catch(function () { return fallback; });
+    return http(domainsUrl, { headers: { 'User-Agent': ua } }).then(function (r) { return r.json(); })
+      .then(function (j) { return normalizeBase((j && j.moviesmod) || fallback); })
+      .catch(function () { return normalizeBase(fallback); });
   }
 
   function getTmdb() {
@@ -95,7 +107,7 @@ function extract(ctx) {
     var $1 = ctx.html(html1);
     var form1 = readForm($1, 'form#landing');
     if (!form1.action) return Promise.resolve(null);
-    return ctx.fetch(form1.action, {
+    return http(form1.action, {
       method: 'POST',
       headers: Object.assign({}, hdrs, { 'Content-Type': 'application/x-www-form-urlencoded', Referer: url }),
       body: formBody(form1.data),
@@ -103,7 +115,7 @@ function extract(ctx) {
       var $2 = ctx.html(html2);
       var form2 = readForm($2, 'form#landing');
       if (!form2.action) return null;
-      return ctx.fetch(form2.action, {
+      return http(form2.action, {
         method: 'POST',
         headers: Object.assign({}, hdrs, { 'Content-Type': 'application/x-www-form-urlencoded', Referer: form1.action }),
         body: formBody(form2.data),
@@ -141,7 +153,7 @@ function extract(ctx) {
     var form1 = readForm($1, 'form#lp-land');
     if (!form1.action && !form1.data._lp_http) return Promise.resolve(null);
     var action1 = fixUrl(form1.action || host + '/', host);
-    return ctx.fetch(action1, {
+    return http(action1, {
       method: 'POST',
       headers: Object.assign({}, hdrs, { 'Content-Type': 'application/x-www-form-urlencoded', Referer: url }),
       body: formBody(form1.data),
@@ -150,17 +162,18 @@ function extract(ctx) {
       var form2 = readForm($2, 'form[id^="lp-s"][id$="-form"]');
       if (!form2.action) return null;
       var action2 = fixUrl(form2.action, host);
-      return ctx.fetch(action2, {
+      return http(action2, {
         method: 'POST',
         headers: Object.assign({}, hdrs, { 'Content-Type': 'application/x-www-form-urlencoded', Referer: action1 }),
         body: formBody(form2.data),
       }).then(function (r) { return r.text(); }).then(function (html3) {
         var body = String(html3 || '');
-        var cookieM = body.match(/sc\(\s*["']([^"']+)["']\s*,\s*["']([^"']+)["']/);
+        var cookieM = body.match(/sc\(\s*["']([^"']+)["']\s*,\s*(?:encodeURIComponent\(\s*)?["']([^"']+)["']/);
         var linkM = body.match(/setAttribute\(\s*["']href["']\s*,\s*["']([^"']+)["']\)/);
         if (!cookieM || !linkM) return null;
         var goUrl = fixUrl(linkM[1], host);
         var cookieVal = cookieM[2].replace(/\\\//g, '/');
+        if (/encodeURIComponent/.test(cookieM[0])) cookieVal = encodeURIComponent(cookieVal);
         return fetchText(goUrl, { Cookie: cookieM[1] + '=' + cookieVal, Referer: action2 }).then(function (html4) {
           return redirectFromHtml(html4);
         });
@@ -184,7 +197,7 @@ function extract(ctx) {
       if (!/video-gen|video-seed|video-leech/i.test(url)) return Promise.resolve(null);
       // Path-token links (instant.video-gen.xyz/<hash>) redirect to a video-seed.dev/?url= page.
       // Range keeps a direct file from downloading in full.
-      return ctx.fetch(url, { headers: Object.assign({}, hdrs, { Range: 'bytes=0-0' }) }).then(function (r) {
+      return http(url, { headers: Object.assign({}, hdrs, { Range: 'bytes=0-0' }) }).then(function (r) {
         var fu = r.url || url;
         if (fu !== url && fu.indexOf('?url=') >= 0) return extractVideoSeed(fu);
         var ct = (r.headers && r.headers.get('content-type')) || '';
@@ -195,7 +208,7 @@ function extract(ctx) {
     if (/^https?(:|%3A)/i.test(token)) {
       return Promise.resolve(/^https?%3A/i.test(token) ? decodeURIComponent(token) : token);
     }
-    return ctx.fetch('https://' + hostname + '/api', {
+    return http('https://' + hostname + '/api', {
       method: 'POST',
       headers: Object.assign({}, hdrs, { 'Content-Type': 'application/x-www-form-urlencoded', 'x-token': hostname, Referer: url }),
       body: 'keys=' + encodeURIComponent(token),
@@ -238,7 +251,7 @@ function extract(ctx) {
               if (u) streams.push({ name: 'Driveseed Instant', url: u, quality: quality, size: size });
             }).catch(function () {}));
           } else {
-            tasks.push(ctx.fetch(abs, { headers: Object.assign({}, hdrs, { Referer: pageUrl }) }).then(function (r) {
+            tasks.push(http(abs, { headers: Object.assign({}, hdrs, { Referer: pageUrl }) }).then(function (r) {
               var fu = r.url || abs;
               if (fu.indexOf('url=') >= 0) streams.push({ name: 'Driveseed Instant', url: fu.split('url=')[1], quality: quality, size: size });
               else if (fu && !/driveseed|driveleech/i.test(fu)) streams.push({ name: 'Driveseed Instant', url: fu, quality: quality, size: size });
@@ -257,9 +270,21 @@ function extract(ctx) {
             });
           }).catch(function () {}));
         } else if (text.indexOf('resume cloud') >= 0 || text.indexOf('worker') >= 0) {
-          tasks.push(fetchText(fixUrl(href, base), { Referer: pageUrl }).then(function (ch) {
+          var resumeHref = fixUrl(href, base);
+          tasks.push(fetchText(resumeHref, { Referer: pageUrl }).then(function (ch) {
             var link = ctx.html(ch)('a.btn-success').first().attr('href');
-            if (link) streams.push({ name: 'Driveseed Cloud', url: link, quality: quality, size: size });
+            if (link && /^https?:/i.test(link)) {
+              streams.push({ name: 'Driveseed Cloud', url: link, quality: quality, size: size });
+              return;
+            }
+            if (typeof ctx.browserSniff !== 'function') return;
+            return ctx.browserSniff(resumeHref, { timeoutMs: 20000 }).then(function (sn) {
+              ((sn && sn.urls) || []).forEach(function (u) {
+                if (u && /^https?:/i.test(u)) {
+                  streams.push({ name: 'Driveseed Cloud', url: u, quality: quality, size: size });
+                }
+              });
+            });
           }).catch(function () {}));
         } else if (text.indexOf('cloud download') >= 0) {
           streams.push({ name: 'Driveseed Cloud', url: fixUrl(href, base), quality: quality, size: size });
@@ -273,8 +298,16 @@ function extract(ctx) {
     return fetchText(url, { Referer: referer }).then(function (html) {
       var $ = ctx.html(html);
       var hrefs = [];
+      var wantEp = isTv ? parseInt(String(ctx.episode || 1), 10) : 0;
       $('a[href*="driveseed.org"], a[href*="driveleech"], a[href*="unblockedgames"], a[href*="examzculture"], a[href*="creativeexpressionsblog"], a[href*="thenaukriadda"], a[href*="examdegree"], a[href*="?sid="]').each(function () {
-        hrefs.push($(this).attr('href'));
+        var href = $(this).attr('href');
+        if (wantEp) {
+          var label = String($(this).text() || '');
+          var em = label.match(/Episode\s*(\d+)/i);
+          if (em && parseInt(em[1], 10) !== wantEp) return;
+          if (!em && /batch|zip|all episodes/i.test(label)) return;
+        }
+        hrefs.push(href);
       });
       var unique = hrefs.filter(function (u, i) { return u && hrefs.indexOf(u) === i; });
       return Promise.all(unique.map(function (link) {
@@ -303,20 +336,29 @@ function extract(ctx) {
     var q = info.title;
     if (isTv && ctx.season) q += ' Season ' + ctx.season;
     var searchUrl = mainUrl + '/?s=' + encodeURIComponent(q);
+    ctx.log('domain=' + mainUrl + ' q=' + q);
     return fetchText(searchUrl).then(function (html) {
+      if (/Just a moment|cf-browser-verification/i.test(html)) {
+        ctx.error('cloudflare challenge on search');
+        return [];
+      }
       var $ = ctx.html(html);
       var targetUrl = '';
-      $('article.gridlove-post, article.latestPost, #content_box article').each(function () {
+      $('article.gridlove-post, article.latestPost, #content_box article, article').each(function () {
         if (targetUrl) return;
-        var title = $('h1.sanket, h2.title a', this).text() || $('a', this).attr('title') || '';
-        var href = $('div.entry-image > a, h2.title a, a', this).first().attr('href');
+        var title = $('h1.sanket, h2.title a, h2 a, h1 a', this).text() || $('a', this).attr('title') || '';
+        var href = $('div.entry-image > a, h2.title a, h2 a, h1 a, a', this).first().attr('href');
         if (href && title.toLowerCase().indexOf(info.title.toLowerCase()) >= 0) targetUrl = href;
       });
-      if (!targetUrl) targetUrl = $('#content_box article > a').first().attr('href');
-      if (!targetUrl) return [];
+      if (!targetUrl) targetUrl = $('#content_box article > a, article a').first().attr('href');
+      if (!targetUrl) {
+        ctx.error('no search hit');
+        return [];
+      }
+      ctx.log('page=' + targetUrl);
       return fetchText(targetUrl).then(function (pageHtml) {
         var $p = ctx.html(pageHtml);
-        var content = $p('.thecontent, .entry-content, #content_box');
+        var content = $p('.thecontent, .entry-content, #content_box, .post-content');
         var hTag = isTv ? 'h3' : 'h4';
         var aTag = isTv ? 'Episode' : 'Download';
         var sTag = isTv ? '(S0?' + String(ctx.season || 1) + '|Season ' + (ctx.season || 1) + ')' : '';
@@ -330,10 +372,25 @@ function extract(ctx) {
           var href = linkEl.attr('href');
           if (href) tasks.push(processLink(href, targetUrl, quality));
         });
+        // Fallback: maxbutton rows anywhere on the post when heading walk misses.
+        if (!tasks.length) {
+          $p('a.maxbutton, a.maxbutton-1').each(function () {
+            var href = $p(this).attr('href');
+            var label = $p(this).text() || '';
+            if (!href) return;
+            if (isTv && !/episode/i.test(label)) return;
+            if (!isTv && !/download|480|720|1080|2160|4k/i.test(label)) return;
+            tasks.push(processLink(href, targetUrl, getQuality(label)));
+          });
+        }
+        ctx.log('quality tasks=' + tasks.length);
         return Promise.all(tasks).then(function (groups) {
           return [].concat.apply([], groups);
         });
       });
     });
-  }).catch(function () { return []; });
+  }).catch(function (e) {
+    ctx.error(e && e.message ? e.message : e);
+    return [];
+  });
 }

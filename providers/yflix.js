@@ -1,215 +1,276 @@
 var SPECS = {
-  "enc": "https://enc-dec.app/api",
-  "db": "https://enc-dec.app/db/flix",
-  "ajax": "https://solarmovie.fi/ajax",
-  "ajaxMirrors": [
-    "https://solarmovie.fi/ajax",
-    "https://1movies.bz/ajax",
-    "https://yflix.to/ajax"
-  ]
+  origin: 'https://1movies.stream',
+  tmdbKey: '439c478a771f35c05022f9feabcca01c',
 };
 
 function extract(ctx) {
   var cfg = Object.assign({}, SPECS, ctx.config || {});
-  var HEADERS = {
-    'User-Agent':
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36',
-    Connection: 'keep-alive',
+  var origin = String(cfg.origin || SPECS.origin).replace(/\/$/, '');
+  var tmdbKey = cfg.tmdbKey || SPECS.tmdbKey;
+  var ua =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36';
+  var htmlHeaders = {
+    'User-Agent': ua,
+    Accept: 'text/html,application/xhtml+xml',
+    Referer: origin + '/',
   };
-  var API = cfg.enc;
-  var DB = cfg.db;
-  var ajaxList = [];
-  function pushAjax(raw) {
-    var v = String(raw || '').replace(/\/$/, '');
-    if (!v || ajaxList.indexOf(v) >= 0) return;
-    ajaxList.push(v);
-  }
-  pushAjax(cfg.ajax);
-  (Array.isArray(cfg.ajaxMirrors) ? cfg.ajaxMirrors : []).forEach(pushAjax);
-  if (!API || !DB || !ajaxList.length) return Promise.resolve([]);
-  var AJAX = ajaxList[0];
-  var isMovie = ctx.type === 'movie';
-  var mediaType = isMovie ? 'movie' : 'tv';
+  var ajaxHeaders = {
+    'User-Agent': ua,
+    Accept: 'application/json, text/javascript, */*; q=0.01',
+    Referer: origin + '/',
+    'X-Requested-With': 'XMLHttpRequest',
+  };
+  var isTv = ctx.type === 'tv' || ctx.type === 'series';
+  var tmdbId = String(ctx.tmdbId || '').trim();
 
-  function ajaxHeaders() {
-    var origin = AJAX.replace(/\/ajax$/, '/');
-    return Object.assign({}, HEADERS, {
-      Referer: origin,
-      Accept: 'application/json',
-    });
+  function pad(n) {
+    n = parseInt(n, 10) || 1;
+    return n < 10 ? '0' + n : String(n);
   }
 
-  function getJson(url) {
-    return ctx.fetch(url, { headers: ajaxHeaders() }).then(function (r) {
-      return r.json();
-    });
-  }
-
-  function postJson(url, body, extra) {
-    var payload = JSON.stringify(body);
-    var headers = Object.assign({}, HEADERS, extra || {}, {
-      'Content-Type': 'application/json',
-      'Content-Length': String(payload.length),
-    });
-    return ctx.fetch(url, { method: 'POST', headers: headers, body: payload }).then(function (r) {
-      return r.json();
-    });
-  }
-
-  function encrypt(text) {
-    return getJson(API + '/enc-movies-flix?text=' + encodeURIComponent(text)).then(function (j) {
-      return j.result;
-    });
-  }
-
-  function decrypt(text) {
-    return postJson(API + '/dec-movies-flix', { text: text }).then(function (j) {
-      return j.result;
-    });
-  }
-
-  function parseHtml(html) {
-    return postJson(API + '/parse-html', { text: html }).then(function (j) {
-      return j.result;
-    });
-  }
-
-  function decryptRapid(embedUrl) {
-    var media = embedUrl.replace('/e/', '/media/').replace('/e2/', '/media/');
-    return getJson(media).then(function (mediaJson) {
-      var encrypted = mediaJson && mediaJson.result;
-      if (!encrypted) throw new Error('no rapid media');
-      return postJson(API + '/dec-rapid', { text: encrypted, agent: HEADERS['User-Agent'] });
-    }).then(function (j) {
-      return j.result;
-    });
-  }
-
-  function formatRapid(rapid) {
-    var streams = [];
-    (rapid.sources || []).forEach(function (src) {
-      var file = src && src.file;
-      if (file) {
-        streams.push({
-          url: file,
-          quality: file.indexOf('.m3u8') >= 0 ? 'Adaptive' : 'Auto',
-          serverType: 'YFlix',
-        });
-      }
-    });
-    return streams;
-  }
-
-  function findEid(db) {
-    var info = db.info || {};
-    var episodes = db.episodes || {};
-    if (isMovie) {
-      var s1 = episodes['1'] || episodes[1] || {};
-      var e1 = s1['1'] || s1[1];
-      return e1 && e1.eid ? e1.eid : null;
+  function abs(u, base) {
+    if (!u) return '';
+    if (/^https?:/i.test(u)) return u;
+    try {
+      return new URL(u, base || origin + '/').toString();
+    } catch (e) {
+      return u;
     }
-    var season = String(ctx.season || 1);
-    var episode = String(ctx.episode || 1);
-    var seasonMap = episodes[season] || {};
-    var ep = seasonMap[episode];
-    if (ep && ep.eid) return ep.eid;
-    var seasons = Object.keys(episodes);
-    if (!seasons.length) return null;
-    var firstSeason = seasons[0];
-    var eps = episodes[firstSeason] || {};
-    var keys = Object.keys(eps);
-    if (!keys.length) return null;
-    return eps[keys[0]].eid;
   }
 
-  function fetchStreamsOn(ajaxBase, eid) {
-    AJAX = ajaxBase;
-    return encrypt(eid)
-      .then(function (encEid) {
-        return getJson(AJAX + '/links/list?eid=' + eid + '&_=' + encEid);
+  function getText(url, headers) {
+    return ctx.fetch(url, { headers: headers || htmlHeaders }).then(function (r) {
+      return r.text();
+    });
+  }
+
+  function mediaMeta() {
+    var title = String(ctx.title || '').trim();
+    var year = String(ctx.year || '').substring(0, 4);
+    if (title) return Promise.resolve({ title: title, year: year });
+    if (!tmdbId) return Promise.resolve({ title: '', year: '' });
+    var kind = isTv ? 'tv' : 'movie';
+    return ctx
+      .fetch(
+        'https://tmdb.forjahq.xyz/3/' +
+          kind +
+          '/' +
+          encodeURIComponent(tmdbId) +
+          '?api_key=' +
+          encodeURIComponent(tmdbKey),
+        { headers: { Accept: 'application/json', 'User-Agent': ua } },
+      )
+      .then(function (r) {
+        return r.json();
       })
-      .then(function (serversResp) {
-        if (!serversResp || !serversResp.result) throw new Error('empty servers');
-        return parseHtml(serversResp.result);
+      .then(function (d) {
+        return {
+          title: (isTv ? d.name : d.title) || '',
+          year: String((isTv ? d.first_air_date : d.release_date) || '').substring(0, 4),
+        };
       })
-      .then(function (servers) {
-        var tasks = [];
-        Object.keys(servers || {}).forEach(function (serverType) {
-          var group = servers[serverType] || {};
-          Object.keys(group).forEach(function (serverKey) {
-            var lid = group[serverKey].lid;
-            tasks.push(
-              encrypt(lid)
-                .then(function (encLid) {
-                  return getJson(AJAX + '/links/view?id=' + lid + '&_=' + encLid);
-                })
-                .then(function (embedResp) {
-                  return decrypt(embedResp.result);
-                })
-                .then(function (decrypted) {
-                  if (
-                    !decrypted ||
-                    !decrypted.url ||
-                    (decrypted.url.indexOf('rapidshare.cc') < 0 &&
-                      decrypted.url.indexOf('rapidshare.work') < 0)
-                  ) {
-                    return [];
+      .catch(function () {
+        return { title: '', year: '' };
+      });
+  }
+
+  function pickHit(html, meta) {
+    var want = isTv ? '/watch-series/' : '/watch-movie/';
+    var year = String(meta.year || '');
+    var hits = [];
+    String(html || '').replace(/href=["']([^"']+)["']/gi, function (_, href) {
+      var u = abs(href, origin + '/');
+      if (u.indexOf(want) >= 0) hits.push(u);
+      return _;
+    });
+    if (!hits.length) return '';
+    if (year) {
+      for (var i = 0; i < hits.length; i++) {
+        if (hits[i].indexOf('-' + year + '-') >= 0 || hits[i].indexOf('-' + year + '/') >= 0) {
+          return hits[i];
+        }
+      }
+    }
+    return hits[0];
+  }
+
+  function slugFromWatch(url) {
+    var m = String(url || '').match(/\/watch-(?:movie|series)\/([^/?#]+)/i);
+    return m ? m[1] : '';
+  }
+
+  function watchUrl(meta) {
+    return getText(origin + '/livesearch?q=' + encodeURIComponent(meta.title), {
+      'User-Agent': ua,
+      Accept: 'text/html',
+      Referer: origin + '/',
+      'X-Requested-With': 'XMLHttpRequest',
+    }).then(function (html) {
+      var hit = pickHit(html, meta);
+      if (hit) return hit;
+      var slug = String(meta.title || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '');
+      return getText(origin + '/search/' + encodeURIComponent(slug) + '/').then(function (page) {
+        return pickHit(page, meta);
+      });
+    });
+  }
+
+  function playPage(watch, meta) {
+    if (!isTv) return Promise.resolve(watch);
+    var slug = slugFromWatch(watch);
+    if (!slug) return Promise.resolve('');
+    var ep =
+      origin +
+      '/episode/' +
+      slug +
+      '/s' +
+      pad(ctx.season || 1) +
+      '-e' +
+      pad(ctx.episode || 1) +
+      '/';
+    return Promise.resolve(ep);
+  }
+
+  function tokenFrom(html) {
+    var m = String(html || '').match(/data-token=["']([^"']+)["']/i);
+    return m ? m[1] : '';
+  }
+
+  function serversFromToken(token, referer) {
+    var body = 'players_show=' + encodeURIComponent(token);
+    return ctx
+      .fetch(origin + '/ajax/ajax.php', {
+        method: 'POST',
+        headers: Object.assign({}, ajaxHeaders, {
+          Referer: referer || origin + '/',
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+        }),
+        body: body,
+      })
+      .then(function (r) {
+        return r.json();
+      })
+      .then(function (arr) {
+        return Array.isArray(arr) ? arr : [];
+      })
+      .catch(function () {
+        return [];
+      });
+  }
+
+  function extractPlayable(html, embedUrl) {
+    var text = String(html || '');
+    var unpacked = (globalThis.__engineUnpack && globalThis.__engineUnpack(text)) || text;
+    var src =
+      (unpacked.match(/file:\s*["'](https?:[^"']+)["']/) ||
+        unpacked.match(/(https?:\/\/[^"'\s]+\.m3u8[^"'\s]*)/) ||
+        unpacked.match(/(https?:\/\/[^"'\s]+\.mp4[^"'\s]*)/) ||
+        [])[1] || '';
+    return src;
+  }
+
+  function row(url, name, referer) {
+    return {
+      url: url,
+      name: 'YFlix ' + (name || 'Server'),
+      quality: url.indexOf('.m3u8') >= 0 ? 'Adaptive' : 'Auto',
+      headers: { 'User-Agent': ua, Referer: referer || origin + '/' },
+    };
+  }
+
+  function resolveEmbed(server) {
+    var link = server && server.link ? String(server.link) : '';
+    var name = (server && server.name) || 'Server';
+    if (!link) return Promise.resolve([]);
+    if (/\.m3u8|\.mp4/i.test(link)) return Promise.resolve([row(link, name, origin + '/')]);
+    function fromHtml(html) {
+      var file = extractPlayable(html, link);
+      if (!file) return [];
+      var r = row(file, name, link);
+      r.pngStrip = 'auto';
+      return [r];
+    }
+    function hopRows() {
+      if (typeof ctx.hop !== 'function') return Promise.resolve([]);
+      return ctx.hop(link).then(function (rows) {
+        return (rows || [])
+          .filter(function (r) {
+            return r && r.url && !/r66nv9ed\.com/i.test(r.url);
+          })
+          .map(function (r) {
+            return {
+              url: r.url,
+              name: 'YFlix ' + name,
+              quality: r.quality || '',
+              pngStrip: 'auto',
+              headers: r.headers || { 'User-Agent': ua, Referer: link },
+            };
+          });
+      });
+    }
+    var embedHeaders = {
+      'User-Agent': ua,
+      Accept: 'text/html,application/xhtml+xml',
+      Referer: origin + '/',
+    };
+    return getText(link, embedHeaders)
+      .then(function (html) {
+        var rows = fromHtml(html);
+        if (rows.length) return rows;
+        if (typeof ctx.chromeFetch === 'function') {
+          return ctx.chromeFetch(link, { headers: embedHeaders }).then(function (r) {
+            return r.text();
+          }).then(function (html2) {
+            var rows2 = fromHtml(html2);
+            return rows2.length ? rows2 : hopRows();
+          });
+        }
+        return hopRows();
+      })
+      .catch(function () {
+        return hopRows();
+      });
+  }
+
+  return mediaMeta()
+    .then(function (meta) {
+      if (!meta.title) return [];
+      return watchUrl(meta).then(function (watch) {
+        if (!watch) return [];
+        return playPage(watch, meta).then(function (page) {
+          if (!page) return [];
+          return getText(page).then(function (html) {
+            var token = tokenFrom(html);
+            if (!token) return [];
+            return serversFromToken(token, page).then(function (servers) {
+              var ordered = servers.slice().sort(function (a, b) {
+                var an = String((a && a.name) || '').toLowerCase();
+                var bn = String((b && b.name) || '').toLowerCase();
+                if (an.indexOf('vidmoly') >= 0) return -1;
+                if (bn.indexOf('vidmoly') >= 0) return 1;
+                return 0;
+              });
+              return Promise.all(ordered.map(resolveEmbed)).then(function (groups) {
+                var out = [];
+                var seen = {};
+                for (var i = 0; i < groups.length; i++) {
+                  var rows = groups[i] || [];
+                  for (var j = 0; j < rows.length; j++) {
+                    var r = rows[j];
+                    if (!r || !r.url || seen[r.url]) continue;
+                    seen[r.url] = true;
+                    out.push(r);
                   }
-                  return decryptRapid(decrypted.url).then(formatRapid);
-                })
-                .then(function (items) {
-                  return (items || []).map(function (s) {
-                    return {
-                      url: s.url,
-                      name: 'YFlix ' + serverType,
-                      quality: s.quality || '',
-                      headers: ajaxHeaders(),
-                    };
-                  });
-                })
-                .catch(function () {
-                  return [];
-                }),
-            );
+                }
+                return out;
+              });
+            });
           });
         });
-        return Promise.all(tasks).then(function (groups) {
-          var out = [];
-          var seen = {};
-          for (var i = 0; i < groups.length; i++) {
-            var rows = groups[i] || [];
-            for (var j = 0; j < rows.length; j++) {
-              var row = rows[j];
-              if (!row.url || seen[row.url]) continue;
-              seen[row.url] = true;
-              out.push(row);
-            }
-          }
-          return out;
-        });
       });
-  }
-
-  function fetchStreams(eid) {
-    function tryAt(i) {
-      if (i >= ajaxList.length) return Promise.resolve([]);
-      return fetchStreamsOn(ajaxList[i], eid).then(function (rows) {
-        if (rows && rows.length) return rows;
-        return tryAt(i + 1);
-      }).catch(function () {
-        return tryAt(i + 1);
-      });
-    }
-    return tryAt(0);
-  }
-
-  return getJson(DB + '/find?tmdb_id=' + ctx.tmdbId + '&type=' + mediaType)
-    .then(function (results) {
-      if (!results || !results.length) return [];
-      var db = results[0];
-      var eid = findEid(db);
-      if (!eid) return [];
-      return fetchStreams(eid);
     })
     .catch(function () {
       return [];

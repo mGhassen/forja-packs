@@ -1,6 +1,7 @@
 var SPECS = {
-  "api": "https://new.vidnest.fun",
+  "api": "https://promox.vidnest.fun",
   "origin": "https://vidnest.fun",
+  "secret": "K3p8vQ2mX9rL5wZ0fN7bG1sH4tJ6dC9_y8S3wM1nQ5pL2",
   "alphabet": "RB0fpH8ZEyVLkv7c2i6MAJ5u3IKFDxlS1NTsnGaqmXYdUrtzjwObCgQP94hoeW+/="
 };
 
@@ -8,6 +9,7 @@ function extract(ctx) {
   var cfg = Object.assign({}, SPECS, ctx.config || {});
   var api = cfg.api;
   var origin = cfg.origin;
+  var secret = cfg.secret || SPECS.secret;
   var alphabet = cfg.alphabet;
   var ua =
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
@@ -60,13 +62,57 @@ function extract(ctx) {
     }
   }
 
+  function b64urlToB64(s) {
+    var t = String(s || '')
+      .replace(/-/g, '+')
+      .replace(/_/g, '/');
+    while (t.length % 4) t += '=';
+    return t;
+  }
+
+  function streamNonce() {
+    var s = '';
+    for (var i = 0; i < 16; i++) s += String.fromCharCode(Math.floor(Math.random() * 256));
+    return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  }
+
+  function withNonce(uri) {
+    return uri + (uri.indexOf('?') >= 0 ? '&' : '?') + '_n=' + encodeURIComponent(streamNonce());
+  }
+
+  function decryptV2(d, n) {
+    var C = ctx.crypto;
+    if (!C || !d || !n || !secret) return '';
+    try {
+      var hex = C.enc.Hex.stringify(C.enc.Base64.parse(b64urlToB64(d)));
+      if (hex.length < 56) return '';
+      var iv = C.enc.Hex.parse(hex.substring(0, 24));
+      var ct = C.enc.Hex.parse(hex.substring(24));
+      var key = C.SHA256(String(n) + '|' + secret);
+      var pt = C.AES.decrypt(
+        { ciphertext: ct },
+        key,
+        { iv: iv, mode: C.mode.GCM },
+      );
+      return C.enc.Utf8.stringify(pt) || '';
+    } catch (e) {
+      return '';
+    }
+  }
+
   function decodeBody(body) {
     try {
       var map = JSON.parse(body);
       if (!map || typeof map !== 'object') return null;
+      if (Number(map.v) === 2 && map.d) {
+        var plain = decryptV2(map.d, map.n);
+        if (!plain) return null;
+        var parsedV2 = JSON.parse(plain);
+        return parsedV2 && typeof parsedV2 === 'object' ? parsedV2 : null;
+      }
       if (map.encrypted === true && map.data) {
-        var plain = decryptCipher(String(map.data));
-        var parsed = JSON.parse(plain);
+        var plainOld = decryptCipher(String(map.data));
+        var parsed = JSON.parse(plainOld);
         return parsed && typeof parsed === 'object' ? parsed : null;
       }
       return map;
@@ -76,7 +122,13 @@ function extract(ctx) {
   }
 
   function isDirect(u) {
-    return /\.m3u8(\?|$)/i.test(u) || /\.mp4(\?|$)/i.test(u) || /\/mp4\//i.test(u);
+    return (
+      /\.m3u8(\?|$)/i.test(u) ||
+      /\.mp4(\?|$)/i.test(u) ||
+      /\/mp4\//i.test(u) ||
+      /master\.txt(\?|$)/i.test(u) ||
+      /\/hls\d*\//i.test(u)
+    );
   }
 
   function preferLangMatch(want, language) {
@@ -99,7 +151,7 @@ function extract(ctx) {
         quality: quality || '',
         language: language || '',
         headers: hdrs || { 'User-Agent': ua },
-        pngStrip: server && server.id === 'hianime' ? 'auto' : undefined,
+        pngStrip: 'auto',
       });
     }
     var urlField = json.url;
@@ -209,13 +261,14 @@ function extract(ctx) {
     var tasks = [];
     animeServers.forEach(function (server) {
       cats.forEach(function (cat) {
-        var uri =
+        var uri = withNonce(
           api +
-          '/' +
-          String(server.path)
-            .replace('{al}', al)
-            .replace('{ep}', ep)
-            .replace('{cat}', cat);
+            '/' +
+            String(server.path)
+              .replace('{al}', al)
+              .replace('{ep}', ep)
+              .replace('{cat}', cat),
+        );
         tasks.push(
           ctx
             .fetch(uri, { headers: headers })
@@ -261,7 +314,7 @@ function extract(ctx) {
     var suffix = isMovie
       ? '/' + tmdbId
       : '/' + tmdbId + '/' + (ctx.season || 1) + '/' + (ctx.episode || 1);
-    var uri = api + '/' + path + suffix;
+    var uri = withNonce(api + '/' + path + suffix);
     return ctx
       .fetch(uri, { headers: headers })
       .then(function (r) {

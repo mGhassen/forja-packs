@@ -1,8 +1,8 @@
 var SPECS = {
-  "origin": "https://www.1shows.bz",
+  "origin": "https://www.1waves.gd",
   "api": "https://api.viduki.net",
-  // AES-256 key derived from makimaDL.wasm tables (rotates with that asset).
-  "downloadKeyHex": "8a4df84251d6e25688e68342d1b28fa281f9bd04a3e437a2cf496e9a896f515b",
+  // AES-256 key = table[indices[i]] ^ static[i] from makimaDL.wasm (rotates with that asset).
+  "downloadKeyHex": "277c377a83ff21a9f052e6ce961b8b58cdfb493ccf77b1ead8a6a6c1af03c533",
   "tmdbKey": "439c478a771f35c05022f9feabcca01c"
 };
 
@@ -32,6 +32,10 @@ function extract(ctx) {
   var season = Number(ctx.season) || 1;
   var episode = Number(ctx.episode) || 1;
 
+  // goodstream / some HubCloud hops JA3-block plain rustls — use Chrome TLS when available.
+  var pageFetch =
+    typeof ctx.chromeFetch === 'function' ? ctx.chromeFetch.bind(ctx) : ctx.fetch.bind(ctx);
+
   function fetchJson(url, headers) {
     return ctx.fetch(url, { headers: headers || apiHeaders }).then(function (r) {
       if (!r.ok) throw new Error('HTTP ' + r.status + ': ' + url);
@@ -40,14 +44,12 @@ function extract(ctx) {
   }
 
   function fetchText(url, headers) {
-    return ctx
-      .fetch(url, { headers: headers || pageHeaders })
-      .then(function (r) {
-        if (!r.ok) throw new Error('HTTP ' + r.status + ': ' + url);
-        return r.text().then(function (html) {
-          return { html: html, url: r.url || url };
-        });
+    return pageFetch(url, { headers: headers || pageHeaders }).then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status + ': ' + url);
+      return r.text().then(function (html) {
+        return { html: html, url: r.url || url };
       });
+    });
   }
 
   function hexToBytes(hex) {
@@ -321,11 +323,12 @@ function extract(ctx) {
     if (/\.(?:m3u8|mpd|mp4|mkv|webm)(?:$|[?#])/i.test(url)) return true;
     try {
       var host = new URL(url).hostname.toLowerCase();
+      // workers.dev soft-404s outside HubCloud session — never treat as playable.
+      if (host.endsWith('.workers.dev')) return false;
       return (
         host === 'fffast.filesdl.in' ||
         host === 'video-downloads.googleusercontent.com' ||
         host === 'fuckingfast.net' ||
-        host.endsWith('.workers.dev') ||
         host.endsWith('.r2.cloudflarestorage.com') ||
         host.indexOf('pixeldrain') >= 0 ||
         host.indexOf('iwebp.store') >= 0
@@ -343,7 +346,10 @@ function extract(ctx) {
         host.endsWith('.moondl.com') ||
         host === 'takefile.link' ||
         host.endsWith('.takefile.link') ||
-        host === 'pixel.hubcloud.cx'
+        host === 'pixel.hubcloud.cx' ||
+        host === 'a.111477.xyz' ||
+        host.endsWith('.111477.xyz') ||
+        host === 'p.111477.xyz'
       );
     } catch (e) {
       return false;
@@ -358,12 +364,14 @@ function extract(ctx) {
       if (
         host === 'pixeldrain.com' ||
         host === 'www.pixeldrain.com' ||
+        host === 'pixeldrain.net' ||
+        host === 'www.pixeldrain.net' ||
         host === 'pixeldrain.dev' ||
         host === 'www.pixeldrain.dev' ||
         host.endsWith('.iwebp.store')
       ) {
-        var m = parsed.pathname.match(/^\/(?:u|l)\/([^/?#]+)/i);
-        if (m) return 'https://pixeldrain.com/api/file/' + m[1];
+        var m = parsed.pathname.match(/^\/(?:u|l|api\/file)\/([^/?#]+)/i);
+        if (m) return appendDownloadQuery('https://pixeldrain.com/api/file/' + m[1]);
       }
     } catch (e) {}
     return u;
@@ -371,16 +379,27 @@ function extract(ctx) {
 
   function preferredDownloadLink(links) {
     var usable = links.filter(function (l) {
-      return l && l.href && !isKnownUnplayableHost(l.href);
+      if (!l || !l.href || isKnownUnplayableHost(l.href)) return false;
+      try {
+        if (new URL(l.href).hostname.toLowerCase().endsWith('.workers.dev')) return false;
+      } catch (e) {}
+      return true;
     });
     var prefs = [
-      /(?:direct download|instant dl)/i,
       /(?:pixeldrain|buzzheavier)/i,
-      /(?:fast cloud|zipdisk)/i,
+      /(?:direct download|instant dl)/i,
     ];
     for (var i = 0; i < prefs.length; i++) {
       var hit = usable.find(function (l) {
-        return prefs[i].test(l.text);
+        // Match host mirrors on href, but never the site logo/home (`/`).
+        if (prefs[i].test(l.text)) return true;
+        if (!prefs[i].test(l.href)) return false;
+        try {
+          var path = new URL(l.href).pathname || '';
+          return path.length > 1;
+        } catch (e) {
+          return false;
+        }
       });
       if (hit) return hit;
     }
@@ -451,32 +470,34 @@ function extract(ctx) {
 
   function pixeldrainDownloadUrl(href) {
     var m = String(href || '').match(
-      /pixeldrain\.(?:dev|net)\/(?:u|api\/file)\/([A-Za-z0-9]+)/i,
+      /pixeldrain\.(?:dev|net|com)\/(?:u|api\/file)\/([A-Za-z0-9]+)/i,
     );
-    if (m) return appendDownloadQuery('https://pixeldrain.net/api/file/' + m[1]);
+    if (m) return appendDownloadQuery('https://pixeldrain.com/api/file/' + m[1]);
     var userUrl = href.replace('/api/file/', '/u/');
     return appendDownloadQuery(userUrl.replace('/u/', '/api/file/'));
   }
 
-  function collectHubCloudLinks($) {
+  function collectHubCloudLinks($, pageUrl) {
     var results = [];
     $('a.btn, a').each(function () {
       var a = $(this);
       var text = a.text().trim();
       var href = a.attr('href') || '';
       if (!href || isHubCloudDrivePage(href)) return;
-      if (/PixelServer/i.test(text) || /pixeldrain\.(?:dev|net)\//i.test(href)) {
-        results.push({ url: pixeldrainDownloadUrl(href), route: 'Pixeldrain' });
+      var row = { referer: pageUrl || '' };
+      if (/PixelServer/i.test(text) || /pixeldrain\.(?:dev|net|com)\//i.test(href)) {
+        results.push(Object.assign(row, { url: pixeldrainDownloadUrl(href), route: 'Pixeldrain' }));
       } else if (/FSLv2/i.test(text)) {
-        results.push({ url: href, route: 'FSLv2' });
+        results.push(Object.assign(row, { url: href, route: 'FSLv2' }));
       } else if (/FSL/i.test(text)) {
-        results.push({ url: href, route: 'FSL' });
-      } else if (/Download File/i.test(text) || /r2\.dev/i.test(href)) {
-        results.push({ url: href, route: 'Direct R2' });
-      } else if (/ZipDisk|Fast Cloud/i.test(text) || /workers\.dev/i.test(href)) {
-        results.push({ url: href, route: 'Fast Cloud' });
-      } else if (/10Gbps/i.test(text) || /pixel\.hubcloud\./i.test(href)) {
-        results.push({ url: href, route: 'HubCloud 10Gbps' });
+        results.push(Object.assign(row, { url: href, route: 'FSL' }));
+      } else if (/workers\.dev/i.test(href) || /ZipDisk|Fast Cloud/i.test(text)) {
+        // workers.dev soft-404s outside the HubCloud session — skip.
+        return;
+      } else if (/Download File/i.test(text) || /r2\.dev|r2\.cloudflarestorage\.com/i.test(href)) {
+        results.push(Object.assign(row, { url: href, route: 'Direct R2' }));
+      } else if (/10Gbps/i.test(text) || /pixel\.hubcloud\.|gpdl\.hubcloud\./i.test(href)) {
+        results.push(Object.assign(row, { url: href, route: 'HubCloud 10Gbps' }));
       }
     });
     return results;
@@ -506,9 +527,10 @@ function extract(ctx) {
           : Promise.resolve(page);
         return next.then(function (linksPage) {
           var html = linksPage.html != null ? linksPage.html : linksPage;
-          var results = collectHubCloudLinks(ctx.html(html));
+          var pageUrl = (linksPage && linksPage.url) || linksUrl || hubCloudUrl;
+          var results = collectHubCloudLinks(ctx.html(html), pageUrl);
           if (results.length || !linksUrl) return results;
-          return collectHubCloudLinks($entry);
+          return collectHubCloudLinks($entry, hubCloudUrl);
         });
       })
       .catch(function () {
@@ -524,7 +546,13 @@ function extract(ctx) {
     var url = absoluteUrl(src.url, site);
     if (!url || isKnownUnplayableHost(url)) return Promise.resolve([]);
     if (isDirectMedia(url)) {
-      return Promise.resolve([{ url: normalizeDirectUrl(url), route: route || routeName('', url) }]);
+      return Promise.resolve([
+        {
+          url: normalizeDirectUrl(url),
+          route: route || routeName('', url),
+          referer: referer,
+        },
+      ]);
     }
     if (/hubcloud/i.test(url) || /hubcloud/i.test(src.label || '') || /4khdhub/i.test(src.label || '')) {
       return extractHubCloud(url).then(function (links) {
@@ -567,13 +595,14 @@ function extract(ctx) {
     var route = resolved.route || routeName(label, resolved.url);
     var name =
       '1Shows - ' + provider + (route ? ' / ' + route : '') + (quality ? ' ' + quality : '');
+    var ref = resolved.referer || site + '/';
     return {
       name: name,
       title: label || undefined,
       url: resolved.url,
       quality: quality || undefined,
       size: size || undefined,
-      headers: { 'User-Agent': ua, Referer: site + '/' },
+      headers: { 'User-Agent': ua, Referer: ref },
     };
   }
 

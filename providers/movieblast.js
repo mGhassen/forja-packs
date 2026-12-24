@@ -1,5 +1,7 @@
 var SPECS = {
-  "api": "https://app.cloud-mb.xyz",
+  // app.cloud-mb.xyz returns plaintext filename paths that 404 on spacemb.
+  // mb.cloud-mb.xyz returns base64 path tokens that the CDN serves.
+  "api": "https://mb.cloud-mb.xyz",
   "token": "jdvhhjv255vghhghdhvfch2565656jhdcghfdf",
   "appId": "com.movieblast",
   "signSecret": "GJ8reydarI7Jqat9rvbAJKNQ9gY4DoEQF2H5nfuI1gi",

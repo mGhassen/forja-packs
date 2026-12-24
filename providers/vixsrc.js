@@ -1,6 +1,6 @@
 var SPECS = {
   "base": "https://vixsrc.to",
-  "subs": "https://sub.wyzie.ru"
+  "subs": "https://sub.wyzie.io"
 };
 
 function extract(ctx) {
@@ -105,26 +105,57 @@ function extract(ctx) {
     return (slash >= 0 ? base.substring(0, slash + 1) : base + '/') + line;
   }
 
-  function buildMasterUrl(base, token, expires) {
-    var sep = base.indexOf('?') >= 0 ? '&' : '?';
-    return base + sep + 'token=' + token + '&expires=' + expires + '&h=1&lang=en';
+  // Site JS only appends truthy masterPlaylist.params (token/expires[/asn]).
+  // Extra h=1/lang=en → 403 HTML Forbidden (soft 404 in probe).
+  function buildMasterUrl(base, params) {
+    if (!base || !params || !params.token || !params.expires) return '';
+    var out = String(base);
+    var sep = out.indexOf('?') >= 0 ? '&' : '?';
+    Object.keys(params).forEach(function (k) {
+      var v = params[k];
+      if (!v) return;
+      out += sep + encodeURIComponent(k) + '=' + encodeURIComponent(v);
+      sep = '&';
+    });
+    return out;
   }
 
   function parseMasterFromHtml(html) {
     if (!html || html.indexOf('masterPlaylist') < 0) return null;
-    var urlMatch = html.match(/url:\s*['"]([^'"]+)['"]/);
-    var tokenMatch = html.match(/['"]?token['"]?\s*:\s*['"]([^'"]+)['"]/);
-    var expiresMatch = html.match(/['"]?expires['"]?\s*:\s*['"]([^'"]+)['"]/);
-    if (urlMatch && tokenMatch && expiresMatch) {
-      return buildMasterUrl(urlMatch[1], tokenMatch[1], expiresMatch[1]);
+
+    var params = {};
+    var tokenMatch = html.match(/masterPlaylist[\s\S]*?['"]token['"]\s*:\s*['"]([^'"]+)['"]/);
+    var expiresMatch = html.match(/masterPlaylist[\s\S]*?['"]expires['"]\s*:\s*['"]([^'"]+)['"]/);
+    var asnMatch = html.match(/masterPlaylist[\s\S]*?['"]asn['"]\s*:\s*['"]([^'"]*)['"]/);
+    if (tokenMatch) params.token = tokenMatch[1];
+    if (expiresMatch) params.expires = expiresMatch[1];
+    if (asnMatch && asnMatch[1]) params.asn = asnMatch[1];
+
+    var base = '';
+    var streamsMatch = html.match(/window\.streams\s*=\s*(\[[\s\S]*?\]);/);
+    if (streamsMatch) {
+      try {
+        var streams = JSON.parse(streamsMatch[1]);
+        var active = null;
+        for (var s = 0; s < streams.length; s++) {
+          if (streams[s] && streams[s].active && streams[s].url) {
+            active = streams[s].url;
+            break;
+          }
+        }
+        if (!active && streams[0] && streams[0].url) active = streams[0].url;
+        if (active) base = active;
+      } catch (e) {}
     }
+    if (!base) {
+      var urlMatch = html.match(/masterPlaylist[\s\S]*?url:\s*['"]([^'"]+)['"]/);
+      if (urlMatch) base = urlMatch[1];
+    }
+    var built = buildMasterUrl(base, params);
+    if (built) return built;
+
     var m3u8 = html.match(/(https?:\/\/[^'"\s]+\.m3u8[^'"\s]*)/);
     if (m3u8) return m3u8[1];
-    var scripts = html.match(/<script[^>]*>([\s\S]*?)<\/script>/gi) || [];
-    for (var i = 0; i < scripts.length; i++) {
-      var hit = scripts[i].match(/(https?:\/\/[^'"\s]+(?:\.m3u8|playlist)[^'"\s]*)/);
-      if (hit) return hit[1];
-    }
     return null;
   }
 

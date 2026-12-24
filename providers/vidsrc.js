@@ -1,34 +1,35 @@
 var SPECS = {
   "api": "https://data.vidsrc.sh/api.php",
   "origin": "https://vidsrc.sh",
+  "gate": "/vs_src.php",
   "wasmProxy": "https://api.allorigins.win/get?disableCache=true&url="
 };
 
 function extract(ctx) {
   var cfg = Object.assign({}, SPECS, ctx.config || {});
-  var api = cfg.api;
+  var apiFallback = cfg.api;
   var site = String(cfg.origin || '').replace(/\/$/, '');
+  var gatePath = String(cfg.gate || '/vs_src.php');
   var wasmProxy = cfg.wasmProxy || '';
-  if (!api || !site) return Promise.resolve([]);
+  if (!site) return Promise.resolve([]);
   var ua =
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
   var isMovie = ctx.type === 'movie';
   var tmdb = ctx.tmdbId != null ? String(ctx.tmdbId).trim() : '';
   var imdb = ctx.imdbId != null ? String(ctx.imdbId).trim() : '';
   if (!tmdb && !imdb) return Promise.resolve([]);
+  var mediaId = tmdb || imdb;
   var season = ctx.season || 1;
   var episode = ctx.episode || 1;
-  var idQuery = tmdb
-    ? 'tmdb=' + encodeURIComponent(tmdb)
-    : 'imdb=' + encodeURIComponent(imdb);
-  var apiUrl =
-    api +
+  var mediaType = isMovie ? 'movie' : 'tv';
+  var gateUrl =
+    site +
+    gatePath +
     '?type=' +
-    (isMovie ? 'movie' : 'tv') +
-    '&' +
-    idQuery +
-    '&stream_urls';
-  if (!isMovie) apiUrl += '&season=' + season + '&episode=' + episode;
+    mediaType +
+    '&id=' +
+    encodeURIComponent(mediaId);
+  if (!isMovie) gateUrl += '&season=' + season + '&episode=' + episode;
 
   var headers = {
     'User-Agent': ua,
@@ -477,7 +478,7 @@ function extract(ctx) {
     return url + (url.indexOf('?') >= 0 ? '&' : '?') + 'token=' + encodeURIComponent(token);
   }
 
-  function stamp(urls) {
+  function stamp(urls, genToken) {
     var origins = [];
     var seen = {};
     urls.forEach(function (url) {
@@ -489,8 +490,15 @@ function extract(ctx) {
     });
     return Promise.all(
       origins.map(function (origin) {
+        var genUrl = origin + '/generate.php';
+        if (genToken) {
+          genUrl +=
+            (genUrl.indexOf('?') >= 0 ? '&' : '?') +
+            'api_token=' +
+            encodeURIComponent(genToken);
+        }
         return ctx
-          .fetch(origin + '/generate.php', {
+          .fetch(genUrl, {
             headers: {
               'User-Agent': ua,
               Accept: '*/*',
@@ -520,10 +528,12 @@ function extract(ctx) {
           url: withToken(url, token),
           name: rows.length ? 'VidSrc · ' + (rows.length + 1) : 'VidSrc',
           quality: 'Auto',
+          pngStrip: 'force',
           headers: {
             'User-Agent': ua,
             Referer: origin + '/',
             Origin: origin,
+            'X-Token': token,
           },
         });
       });
@@ -531,33 +541,161 @@ function extract(ctx) {
     });
   }
 
-  ctx.log('start ' + apiUrl);
+  function absUrl(base, rel) {
+    if (!rel) return '';
+    if (/^https?:\/\//i.test(rel)) return rel;
+    var origin = originOf(base);
+    if (rel.charAt(0) === '/') return origin + rel;
+    return origin + '/' + rel;
+  }
+
+  function parseWindowAssign(html, name) {
+    var marker = 'window.' + name;
+    var at = String(html || '').indexOf(marker);
+    if (at < 0) return null;
+    var eq = html.indexOf('=', at);
+    if (eq < 0) return null;
+    var i = eq + 1;
+    while (i < html.length && /\s/.test(html.charAt(i))) i++;
+    if (html.charAt(i) !== '{') return null;
+    var depth = 0;
+    var start = i;
+    for (; i < html.length; i++) {
+      var ch = html.charAt(i);
+      if (ch === '{') depth++;
+      else if (ch === '}') {
+        depth--;
+        if (depth === 0) {
+          try {
+            return JSON.parse(html.slice(start, i + 1));
+          } catch (e) {
+            return null;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  function streamsFromApiJson(json, genToken) {
+    var data = json && json.data;
+    var packed = data && data.stream_urls;
+    if (!packed) return Promise.resolve([]);
+    if (Array.isArray(packed)) return stamp(packed.filter(Boolean), genToken);
+    if (typeof packed !== 'string') return Promise.resolve([]);
+    return loadWasm(json.vs).then(function (wasm) {
+      if (!wasm) {
+        ctx.log('wasm missing');
+        return [];
+      }
+      var key = keyFromWasm(wasm);
+      if (!key) {
+        ctx.log('key missing');
+        return [];
+      }
+      var urls = decryptUrls(bytesFromB64(packed), key);
+      ctx.log('urls=' + urls.length);
+      if (!urls.length) return [];
+      return stamp(urls, genToken || json.gen_token || '');
+    });
+  }
+
+  function fetchStreamApi(apiUrl, apiToken, referer) {
+    var url = apiUrl;
+    if (apiToken) {
+      url +=
+        (url.indexOf('?') >= 0 ? '&' : '?') +
+        'api_token=' +
+        encodeURIComponent(apiToken);
+    }
+    var origin = originOf(referer) || site;
+    ctx.log('api ' + url.replace(/api_token=[^&]+/, 'api_token=…'));
+    return ctx
+      .fetch(url, {
+        headers: {
+          'User-Agent': ua,
+          Accept: 'application/json, text/plain, */*',
+          Referer: referer || site + '/',
+          Origin: origin,
+        },
+      })
+      .then(function (r) {
+        if (!r || !r.ok) throw new Error('api http ' + (r && r.status));
+        return r.json();
+      });
+  }
+
+  ctx.log('gate ' + gateUrl);
   return ctx
-    .fetch(apiUrl, { headers: headers })
+    .fetch(gateUrl, {
+      headers: {
+        'User-Agent': ua,
+        Accept: 'application/json, text/plain, */*',
+        Referer: site + '/embed/' + mediaType + '/' + encodeURIComponent(mediaId),
+        Origin: site,
+      },
+    })
     .then(function (r) {
-      if (!r || !r.ok) return null;
+      if (!r || !r.ok) throw new Error('gate http ' + (r && r.status));
       return r.json();
     })
-    .then(function (json) {
-      var data = json && json.data;
-      var packed = data && data.stream_urls;
-      if (!packed) return [];
-      if (Array.isArray(packed)) return stamp(packed.filter(Boolean));
-      if (typeof packed !== 'string') return [];
-      return loadWasm(json.vs).then(function (wasm) {
-        if (!wasm) {
-          ctx.log('wasm missing');
-          return [];
-        }
-        var key = keyFromWasm(wasm);
-        if (!key) {
-          ctx.log('key missing');
-          return [];
-        }
-        var urls = decryptUrls(bytesFromB64(packed), key);
-        ctx.log('urls=' + urls.length);
-        if (!urls.length) return [];
-        return stamp(urls);
+    .then(function (gate) {
+      var embedSrc = gate && gate.src;
+      if (!embedSrc) throw new Error('gate missing src');
+      ctx.log('embed ' + embedSrc.split('?')[0]);
+      return ctx
+        .fetch(embedSrc, {
+          headers: {
+            'User-Agent': ua,
+            Accept: 'text/html,application/xhtml+xml',
+            Referer: site + '/',
+          },
+        })
+        .then(function (r) {
+          if (!r || !r.ok) throw new Error('embed http ' + (r && r.status));
+          return r.text().then(function (html) {
+            return { embedSrc: embedSrc, html: html };
+          });
+        });
+    })
+    .then(function (outer) {
+      var cfgOuter = parseWindowAssign(outer.html, 'CFG') || {};
+      var playerRel = cfgOuter.playerUrl;
+      if (!playerRel) throw new Error('embed missing playerUrl');
+      var playerUrl = absUrl(outer.embedSrc, playerRel);
+      ctx.log('player ' + playerUrl.split('?')[0]);
+      return ctx
+        .fetch(playerUrl, {
+          headers: {
+            'User-Agent': ua,
+            Accept: 'text/html,application/xhtml+xml',
+            Referer: outer.embedSrc,
+          },
+        })
+        .then(function (r) {
+          if (!r || !r.ok) throw new Error('player http ' + (r && r.status));
+          return r.text().then(function (html) {
+            return { playerUrl: playerUrl, html: html };
+          });
+        });
+    })
+    .then(function (inner) {
+      var config = parseWindowAssign(inner.html, 'CONFIG') || {};
+      var apiUrl = config.api || '';
+      var apiToken = config.apiToken || '';
+      if (!apiUrl) {
+        apiUrl =
+          (apiFallback || '') +
+          '?type=' +
+          mediaType +
+          '&' +
+          (tmdb ? 'tmdb=' + encodeURIComponent(tmdb) : 'imdb=' + encodeURIComponent(imdb)) +
+          '&stream_urls';
+        if (!isMovie) apiUrl += '&season=' + season + '&episode=' + episode;
+      }
+      if (!apiToken) throw new Error('player missing apiToken');
+      return fetchStreamApi(apiUrl, apiToken, inner.playerUrl).then(function (json) {
+        return streamsFromApiJson(json, json.gen_token || apiToken);
       });
     })
     .catch(function (e) {

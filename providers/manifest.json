@@ -4,7 +4,7 @@
   "name": "ForjaHQ Providers",
   "description": "VOD, anime, and drama stream extractors plus file-host hops.",
   "author": "ForjaHQ",
-  "version": "1.6.86",
+  "version": "1.6.103",
   "tags": [
     "providers",
     "anime",
@@ -188,10 +188,12 @@
       "entry": "multiembed.js",
       "types": [
         "movie",
-        "tv",
-        "drama"
+        "tv"
       ],
       "kind": "http",
+      "hops": [
+        "hop-streamwish"
+      ],
       "languages": [
         {
           "kind": "sub",
@@ -508,6 +510,10 @@
         "tv"
       ],
       "kind": "http",
+      "hops": [
+        "hop-vidmoly",
+        "hop-filemoon"
+      ],
       "languages": [
         {
           "kind": "sub",
@@ -1161,10 +1167,12 @@
       "entry": "multiembed.js",
       "types": [
         "movie",
-        "tv",
-        "drama"
+        "tv"
       ],
       "kind": "http",
+      "hops": [
+        "hop-streamwish"
+      ],
       "languages": [
         {
           "kind": "sub",
@@ -1185,6 +1193,16 @@
         "tv"
       ],
       "kind": "http",
+      "hops": [
+        "hop-filemoon",
+        "hop-byse",
+        "hop-voe",
+        "hop-doodstream",
+        "hop-mixdrop",
+        "hop-streamwish",
+        "hop-vidmoly",
+        "hop-luluvdo"
+      ],
       "languages": [
         {
           "kind": "sub",
@@ -2129,8 +2147,7 @@
       "name": "FshareTV",
       "entry": "fsharetv.js",
       "types": [
-        "movie",
-        "tv"
+        "movie"
       ],
       "languages": [
         {
@@ -2149,8 +2166,7 @@
       "name": "FSonic",
       "entry": "fsonic.js",
       "types": [
-        "movie",
-        "tv"
+        "movie"
       ],
       "languages": [
         {
@@ -2676,7 +2692,10 @@
         "bysebuho.com",
         "kaydendown.lol",
         "n1mwq.org",
-        "amrox.org"
+        "amrox.org",
+        "byseraguci.com",
+        "bxpway.org",
+        "mfw09.org"
       ]
     },
     {
@@ -2723,7 +2742,8 @@
         "vidmoly.to",
         "vidmoly.me",
         "vidmoly.net",
-        "vidmoly.biz"
+        "vidmoly.biz",
+        "kaembed.net"
       ]
     },
     {
@@ -2803,7 +2823,8 @@
         "mixdrop.to",
         "mdy48tn97.com",
         "mixdrop.top",
-        "mxdrop.top"
+        "mxdrop.top",
+        "mxdrop.st"
       ]
     },
     {
@@ -2820,7 +2841,10 @@
         "streamwish.com",
         "ajmidyad.sbs",
         "wishfast.top",
-        "embedwish.com"
+        "embedwish.com",
+        "hanerix.com",
+        "dhcplay.com",
+        "streamhg.com"
       ]
     },
     {
@@ -2837,7 +2861,8 @@
         "uqload.co",
         "uqload.io",
         "uqload.to",
-        "uqload.vc"
+        "uqload.vc",
+        "uqload.cx"
       ]
     },
     {

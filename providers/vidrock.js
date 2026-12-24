@@ -1,5 +1,5 @@
 var SPECS = {
-  "origin": "https://vidrock.ru",
+  "origin": "https://vidrock.to",
   "subOrigin": "https://sub.vdrk.site",
   "aesKey": "7f3e9c2a8b5d1f4e6a9c3b7d2e5f8a1c4b6d9e2f5a8c1b4d7e9f2a5c8b1d4e7f"
 };
@@ -77,7 +77,7 @@ function extract(ctx) {
   }
 
   function loadSubtitles() {
-    // Site player: v2 = Internal, v1 = Open Subtitles (same paths as vidrock.ru bundle).
+    // Site player: v2 = Internal, v1 = Open Subtitles.
     return Promise.all([
       fetchSubs('/v2/' + path, 'Internal'),
       fetchSubs('/v1/' + path, 'Open Subtitles'),
@@ -96,7 +96,7 @@ function extract(ctx) {
   }
 
   function row(url, name, language, subtitles) {
-    // CDNs (ngcorp / workers / digitalmonarch / …) 403 without vidrock.ru Referer.
+    // CDNs 403 without vidrock.to Referer.
     var label = 'VidRock ' + name + (language ? ' [' + language + ']' : '');
     var out = {
       url: url,

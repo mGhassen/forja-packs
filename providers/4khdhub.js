@@ -1,5 +1,5 @@
 var SPECS = {
-  "base": "https://4khdhub.one",
+  "base": "https://4khdhub.lol",
   "name": "4KHDHub",
   "domainsUrl": "https://raw.githubusercontent.com/mGhassen/forja-packs/main/domains.json",
   "tmdbKey": "439c478a771f35c05022f9feabcca01c"
@@ -27,13 +27,22 @@ function extract(ctx) {
     });
   }
 
+  function normalizeBase(url) {
+    var u = String(url || domain || '').replace(/\/$/, '');
+    // .one permanently redirects to .lol — prefer the live host.
+    if (/4khdhub\.one$/i.test(u.replace(/^https?:\/\//i, '').split('/')[0])) {
+      return 'https://4khdhub.lol';
+    }
+    return u || 'https://4khdhub.lol';
+  }
+
   function latestDomain() {
     return fetchJson(domainsUrl)
       .then(function (j) {
-        return (j && j['4khdhub']) || domain;
+        return normalizeBase((j && j['4khdhub']) || domain);
       })
       .catch(function () {
-        return domain;
+        return normalizeBase(domain);
       });
   }
 
@@ -304,20 +313,6 @@ function extract(ctx) {
     };
 
     var hubCloudLink = '';
-    $(el)
-      .find('a')
-      .each(function () {
-        var a = $(this);
-        var text = a.text();
-        var href = a.attr('href') || '';
-        if (!hubCloudLink && (/HubCloud/i.test(text) || /hubcloud/i.test(href))) hubCloudLink = href;
-      });
-    if (hubCloudLink) {
-      return resolveRedirect(hubCloudLink, domain).then(function (u) {
-        return u ? { url: u, meta: meta } : null;
-      });
-    }
-
     var hubDriveLink = '';
     $(el)
       .find('a')
@@ -325,22 +320,34 @@ function extract(ctx) {
         var a = $(this);
         var text = a.text();
         var href = a.attr('href') || '';
+        if (!hubCloudLink && (/HubCloud/i.test(text) || /hubcloud/i.test(href))) hubCloudLink = href;
         if (!hubDriveLink && (/HubDrive/i.test(text) || /hubdrive/i.test(href))) hubDriveLink = href;
       });
-    if (!hubDriveLink) return Promise.resolve(null);
-    return resolveRedirect(hubDriveLink, domain).then(function (resolvedDrive) {
-      if (!resolvedDrive) return null;
-      return fetchText(resolvedDrive).then(function (innerHtml) {
-        var $2 = ctx.html(innerHtml);
-        var innerCloud = '';
-        $2('a').each(function () {
-          var a = $2(this);
-          var text = a.text();
-          var href = a.attr('href') || '';
-          if (!innerCloud && (/HubCloud/i.test(text) || /hubcloud/i.test(href))) innerCloud = href;
-        });
-        return innerCloud ? { url: innerCloud, meta: meta } : null;
-      });
+
+    var jobs = [];
+    // HubDrive ajax → drive.usercontent (playable). HubCloud "Download File"
+    // workers.dev wraps the same GDrive file and soft-404s on quota.
+    if (hubDriveLink) {
+      jobs.push(
+        resolveRedirect(hubDriveLink, domain).then(function (u) {
+          if (!u) return [];
+          ctx.log('hubdrive=' + u);
+          return extractHubDrive(u, meta);
+        }),
+      );
+    }
+    if (hubCloudLink) {
+      jobs.push(
+        resolveRedirect(hubCloudLink, domain).then(function (u) {
+          if (!u) return [];
+          ctx.log('hubcloud=' + u);
+          return extractHubCloud(u, meta);
+        }),
+      );
+    }
+    if (!jobs.length) return Promise.resolve([]);
+    return Promise.all(jobs).then(function (groups) {
+      return [].concat.apply([], groups);
     });
   }
 
@@ -371,6 +378,34 @@ function extract(ctx) {
     return appendDownloadQuery(userUrl.replace('/u/', '/api/file/'));
   }
 
+  // HubCloud workers.dev paths include raw spaces / brackets in the filename
+  // segment — probes and players treat that as a soft 404. Encode path only.
+  // Do not use `new URL()` here: it throws on unencoded spaces and we would
+  // return the raw broken href unchanged.
+  function encodeDownloadUrl(url) {
+    var raw = String(url || '')
+      .replace(/&amp;/g, '&')
+      .trim();
+    if (!raw) return '';
+    var m = raw.match(/^(https?:\/\/[^\/?#]+)(\/[^?#]*)?(\?[^#]*)?(#.*)?$/i);
+    if (!m) return raw;
+    var origin = m[1];
+    var path = m[2] || '';
+    var query = m[3] || '';
+    var hash = m[4] || '';
+    var encodedPath = path
+      .split('/')
+      .map(function (seg) {
+        if (!seg) return seg;
+        try {
+          seg = decodeURIComponent(seg);
+        } catch (e) {}
+        return encodeURIComponent(seg).replace(/%3A/gi, ':');
+      })
+      .join('/');
+    return origin + encodedPath + query + hash;
+  }
+
   function unwrapDlPhpLink(url) {
     var m = String(url || '').match(/[?&]link=([^&]+)/i);
     if (!m) return '';
@@ -387,10 +422,74 @@ function extract(ctx) {
     var u = String(url || '');
     if (!u) return false;
     if (/video-downloads\.googleusercontent\.com/i.test(u)) return true;
+    if (/drive\.usercontent\.google\.com\/download/i.test(u)) return true;
     if (/r2\.dev|r2\.cloudflarestorage\.com/i.test(u)) return true;
     if (/pixeldrain\.(?:net|dev)\/api\/file\//i.test(u)) return true;
     if (/\.(?:mp4|mkv|webm|m3u8)(?:$|[?#])/i.test(u)) return true;
     return false;
+  }
+
+  function googleFileIdFromUrl(url) {
+    var u = String(url || '');
+    var m =
+      u.match(/\/file\/d\/([A-Za-z0-9_-]{20,})/i) ||
+      u.match(/[?&]id=([A-Za-z0-9_-]{20,})(?:&|$)/i) ||
+      u.match(/https?:\/\/[^\/?#]+\/([A-Za-z0-9_-]{25,})(?:\?|#|$)/i);
+    return m ? m[1] : '';
+  }
+
+  function googleUserContentUrl(fileId) {
+    return (
+      'https://drive.usercontent.google.com/download?id=' +
+      encodeURIComponent(fileId) +
+      '&export=download&confirm=t'
+    );
+  }
+
+  // HubDrive /file/<id> → POST ajax direct-download → GDrive file id → usercontent.
+  function extractHubDrive(hubDriveUrl, baseMeta) {
+    var fileId = '';
+    var origin = '';
+    try {
+      var parsed = new URL(hubDriveUrl);
+      origin = parsed.origin;
+      var pm = parsed.pathname.match(/\/file\/(\d+)/i);
+      if (pm) fileId = pm[1];
+    } catch (e) {
+      var m2 = String(hubDriveUrl || '').match(/\/file\/(\d+)/i);
+      if (m2) fileId = m2[1];
+    }
+    if (!fileId || !origin) return Promise.resolve([]);
+    return ctx
+      .fetch(origin + '/ajax.php?ajax=direct-download', {
+        method: 'POST',
+        headers: Object.assign({}, headers, {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'X-Requested-With': 'XMLHttpRequest',
+          Referer: hubDriveUrl,
+          Accept: 'application/json',
+        }),
+        body: 'id=' + encodeURIComponent(fileId),
+      })
+      .then(function (r) {
+        return r.json();
+      })
+      .then(function (j) {
+        if (!j || String(j.code) !== '200') return [];
+        var gd = (j.data && j.data.gd) || '';
+        var gfid = googleFileIdFromUrl(gd);
+        if (!gfid) return [];
+        var meta = {
+          bytes: (j.data && j.data.s) || baseMeta.bytes,
+          height: baseMeta.height,
+          title: (j.data && j.data.n) || baseMeta.title,
+        };
+        ctx.log('hubdrive gfid=' + gfid);
+        return [{ source: 'HubDrive', url: googleUserContentUrl(gfid), meta: meta }];
+      })
+      .catch(function () {
+        return [];
+      });
   }
 
   function needsHubCloudDirectize(url) {
@@ -405,9 +504,13 @@ function extract(ctx) {
       .trim();
     if (!u) return Promise.resolve('');
     var fromQuery = unwrapDlPhpLink(u);
-    if (fromQuery && isPlayableDirect(fromQuery)) return Promise.resolve(fromQuery);
-    if (isPlayableDirect(u)) return Promise.resolve(u);
-    if (!needsHubCloudDirectize(u)) return Promise.resolve(u);
+    if (fromQuery && isPlayableDirect(fromQuery)) {
+      return Promise.resolve(encodeDownloadUrl(fromQuery));
+    }
+    if (isPlayableDirect(u) || /workers\.dev\//i.test(u)) {
+      return Promise.resolve(encodeDownloadUrl(u));
+    }
+    if (!needsHubCloudDirectize(u)) return Promise.resolve(encodeDownloadUrl(u));
     var start = fromQuery || u;
     // HEAD only — never GET the eventual googleusercontent body during extract.
     return ctx
@@ -415,8 +518,8 @@ function extract(ctx) {
       .then(function (r) {
         var finalUrl = (r && r.url) || start;
         var unwrapped = unwrapDlPhpLink(finalUrl);
-        if (unwrapped && isPlayableDirect(unwrapped)) return unwrapped;
-        if (isPlayableDirect(finalUrl)) return finalUrl;
+        if (unwrapped && isPlayableDirect(unwrapped)) return encodeDownloadUrl(unwrapped);
+        if (isPlayableDirect(finalUrl)) return encodeDownloadUrl(finalUrl);
         return '';
       })
       .catch(function () {
@@ -431,6 +534,8 @@ function extract(ctx) {
       var text = a.text().trim();
       var href = a.attr('href') || '';
       if (!href || isHubCloudDrivePage(href)) return;
+      // workers.dev "Download File" / ZipDisk → GDrive quota HTML soft-404. Skip.
+      if (/workers\.dev/i.test(href) || /ZipDisk/i.test(text)) return;
       if (/PixelServer/i.test(text) || /pixeldrain\.(?:dev|net)\//i.test(href)) {
         results.push({
           source: 'HubCloud (PixelServer)',
@@ -441,13 +546,8 @@ function extract(ctx) {
         results.push({ source: 'FSLv2', url: href, meta: meta });
       } else if (/FSL/i.test(text)) {
         results.push({ source: 'FSL', url: href, meta: meta });
-      } else if (
-        /Download File/i.test(text) ||
-        /r2\.dev|r2\.cloudflarestorage\.com/i.test(href)
-      ) {
+      } else if (/r2\.dev|r2\.cloudflarestorage\.com/i.test(href)) {
         results.push({ source: 'Direct R2', url: href, meta: meta });
-      } else if (/ZipDisk/i.test(text) || /workers\.dev/i.test(href)) {
-        results.push({ source: 'ZipDisk Server', url: href, meta: meta });
       } else if (
         /10Gbps/i.test(text) ||
         /pixel\.hubcloud\.|gpdl\.hubcloud\./i.test(href)
@@ -561,31 +661,31 @@ function extract(ctx) {
           ctx.log('items=' + items.length + (isTv ? ' ' + seasonStr + ' ' + episodeStr : ''));
           return Promise.all(
             items.map(function (item) {
-              return extractSourceResult($, item).then(function (result) {
-                if (!result || !result.url) {
+              return extractSourceResult($, item).then(function (links) {
+                if (!links || !links.length) {
                   ctx.log('item skipped (no hub link)');
                   return [];
                 }
-                ctx.log('hub=' + result.url);
-                return extractHubCloud(result.url, result.meta).then(function (links) {
-                  ctx.log('streams_from_hub=' + links.length);
-                  return links.map(function (link) {
-                    var release =
-                      link.meta.title || result.meta.title || '';
-                    var sizeLabel = formatBytes(link.meta.bytes || 0);
-                    return {
-                      name:
-                        '4KHDHub - ' +
-                        link.source +
-                        (result.meta.height ? ' ' + result.meta.height + 'p' : ''),
-                      title: release || undefined,
-                      url: link.url,
-                      quality: result.meta.height
-                        ? String(result.meta.height) + 'p'
-                        : undefined,
-                      size: sizeLabel !== '0 B' ? sizeLabel : undefined,
-                    };
-                  });
+                ctx.log('streams_from_hub=' + links.length);
+                return links.map(function (link) {
+                  var release = (link.meta && link.meta.title) || '';
+                  var height = (link.meta && link.meta.height) || 0;
+                  var sizeLabel = formatBytes((link.meta && link.meta.bytes) || 0);
+                  var playUrl = encodeDownloadUrl(link.url);
+                  var row = {
+                    name:
+                      '4KHDHub - ' +
+                      link.source +
+                      (height ? ' ' + height + 'p' : ''),
+                    title: release || undefined,
+                    url: playUrl,
+                    quality: height ? String(height) + 'p' : undefined,
+                    size: sizeLabel !== '0 B' ? sizeLabel : undefined,
+                  };
+                  if (/drive\.usercontent\.google\.com/i.test(playUrl)) {
+                    row.headers = { 'User-Agent': ua };
+                  }
+                  return row;
                 });
               });
             }),

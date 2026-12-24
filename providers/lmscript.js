@@ -12,13 +12,81 @@ function extract(ctx) {
     Accept: 'application/json',
   };
   var playHeaders = { 'User-Agent': ua };
-
-  // Movies only
-  if (ctx.type === 'tv' || ctx.season != null) return Promise.resolve([]);
-
+  var isTv = ctx.type === 'tv' || ctx.type === 'series' || ctx.season != null;
   var title = String(ctx.title || '');
   if (!title) return Promise.resolve([]);
   var tmdbId = ctx.tmdbId != null && String(ctx.tmdbId).trim() ? String(ctx.tmdbId).trim() : '';
+
+  function rowsFromStreams(streams, prefix) {
+    var out = [];
+    if (!streams || typeof streams !== 'object') return out;
+    Object.keys(streams).forEach(function (quality) {
+      var streamUrl = streams[quality] != null ? String(streams[quality]) : '';
+      if (!streamUrl) return;
+      out.push({
+        url: streamUrl,
+        name: prefix + ' · ' + quality,
+        quality: quality,
+        headers: playHeaders,
+      });
+    });
+    return out;
+  }
+
+  function pickByTmdbOrTitle(items, titleKeys) {
+    var i;
+    if (tmdbId) {
+      for (i = 0; i < items.length; i++) {
+        var it = items[i];
+        if (!it || typeof it !== 'object') continue;
+        if (String(it.tmdb_prefix) === tmdbId || String(it.tmdb_id) === tmdbId) return it;
+      }
+    }
+    var lower = title.toLowerCase();
+    for (i = 0; i < items.length; i++) {
+      var row = items[i];
+      if (!row) continue;
+      for (var k = 0; k < titleKeys.length; k++) {
+        if (row[titleKeys[k]] != null && String(row[titleKeys[k]]).toLowerCase() === lower) return row;
+      }
+    }
+    return items[0] || null;
+  }
+
+  if (isTv) {
+    var season = Number(ctx.season) || 1;
+    var episode = Number(ctx.episode) || 1;
+    return ctx
+      .fetch(
+        origin +
+          '/v1/shows?filters[q]=' +
+          encodeURIComponent(title) +
+          '&expand=episodes.streams',
+        { headers: headers },
+      )
+      .then(function (r) {
+        if (!r.ok) return [];
+        return r.json();
+      })
+      .then(function (data) {
+        if (!data || !Array.isArray(data.items) || !data.items.length) return [];
+        var show = pickByTmdbOrTitle(data.items, ['title', 'name']);
+        var eps = show && Array.isArray(show.episodes) ? show.episodes : [];
+        var hit = null;
+        for (var i = 0; i < eps.length; i++) {
+          var ep = eps[i];
+          if (!ep) continue;
+          if (Number(ep.season) === season && Number(ep.episode) === episode) {
+            hit = ep;
+            break;
+          }
+        }
+        return rowsFromStreams(hit && hit.streams, 'LMScript');
+      })
+      .catch(function () {
+        return [];
+      });
+  }
 
   return ctx
     .fetch(
@@ -34,52 +102,8 @@ function extract(ctx) {
     })
     .then(function (data) {
       if (!data || !Array.isArray(data.items) || !data.items.length) return [];
-      var items = data.items;
-      var movie = null;
-      var i;
-
-      if (tmdbId) {
-        for (i = 0; i < items.length; i++) {
-          var it = items[i];
-          if (!it || typeof it !== 'object') continue;
-          if (
-            String(it.tmdb_prefix) === tmdbId ||
-            String(it.tmdb_id) === tmdbId
-          ) {
-            movie = it;
-            break;
-          }
-        }
-      }
-
-      if (!movie) {
-        var lower = title.toLowerCase();
-        for (i = 0; i < items.length; i++) {
-          if (
-            items[i] &&
-            items[i].title != null &&
-            String(items[i].title).toLowerCase() === lower
-          ) {
-            movie = items[i];
-            break;
-          }
-        }
-      }
-      if (!movie) movie = items[0];
-      if (!movie || !movie.streams || typeof movie.streams !== 'object') return [];
-
-      var out = [];
-      Object.keys(movie.streams).forEach(function (quality) {
-        var streamUrl = movie.streams[quality] != null ? String(movie.streams[quality]) : '';
-        if (!streamUrl) return;
-        out.push({
-          url: streamUrl,
-          name: 'LMScript · ' + quality,
-          quality: quality,
-          headers: playHeaders,
-        });
-      });
-      return out;
+      var movie = pickByTmdbOrTitle(data.items, ['title']);
+      return rowsFromStreams(movie && movie.streams, 'LMScript');
     })
     .catch(function () {
       return [];

@@ -43,6 +43,8 @@ function extract(ctx) {
   var tmdbId = String(ctx.tmdbId || '');
   if (!tmdbId) return Promise.resolve([]);
 
+  var http = typeof ctx.chromeFetch === 'function' ? ctx.chromeFetch.bind(ctx) : ctx.fetch.bind(ctx);
+
   function formatQuality(raw) {
     var lower = String(raw || '').toLowerCase();
     if (lower.indexOf('2160') >= 0 || lower.indexOf('4k') >= 0) return '4K';
@@ -70,8 +72,7 @@ function extract(ctx) {
     if (ctx.imdbId) q += '&imdbId=' + encodeURIComponent(String(ctx.imdbId));
     if (server.extra) q += '&' + server.extra;
 
-    return ctx
-      .fetch(api + '/' + server.endpoint + '/sources?' + q, { headers: headers })
+    return http(api + '/' + server.endpoint + '/sources?' + q, { headers: headers })
       .then(function (r) {
         return r.text();
       })
@@ -111,8 +112,7 @@ function extract(ctx) {
       });
   }
 
-  return ctx
-    .fetch(api + '/seed?mediaId=' + encodeURIComponent(tmdbId), { headers: headers })
+  return http(api + '/seed?mediaId=' + encodeURIComponent(tmdbId), { headers: headers })
     .then(function (r) {
       return r.json();
     })

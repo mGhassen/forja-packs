@@ -1,0 +1,131 @@
+{
+  "movie": [
+    {
+      "tmdb_id": "550",
+      "imdb_id": "tt0137523",
+      "title": "Fight Club",
+      "year": "1999",
+      "media": "movie"
+    },
+    {
+      "tmdb_id": "27205",
+      "imdb_id": "tt1375666",
+      "title": "Inception",
+      "year": "2010",
+      "media": "movie"
+    },
+    {
+      "tmdb_id": "155",
+      "imdb_id": "tt0468569",
+      "title": "The Dark Knight",
+      "year": "2008",
+      "media": "movie"
+    },
+    {
+      "tmdb_id": "157336",
+      "imdb_id": "tt0816692",
+      "title": "Interstellar",
+      "year": "2014",
+      "media": "movie"
+    }
+  ],
+  "tv": [
+    {
+      "tmdb_id": "1396",
+      "imdb_id": "tt0903747",
+      "title": "Breaking Bad",
+      "year": "2008",
+      "season": 1,
+      "episode": 1,
+      "media": "tv"
+    },
+    {
+      "tmdb_id": "94997",
+      "imdb_id": "tt11198330",
+      "title": "House of the Dragon",
+      "year": "2022",
+      "season": 1,
+      "episode": 1,
+      "media": "tv"
+    },
+    {
+      "tmdb_id": "1399",
+      "imdb_id": "tt0944947",
+      "title": "Game of Thrones",
+      "year": "2011",
+      "season": 1,
+      "episode": 1,
+      "media": "tv"
+    },
+    {
+      "tmdb_id": "66732",
+      "imdb_id": "tt4574334",
+      "title": "Stranger Things",
+      "year": "2016",
+      "season": 1,
+      "episode": 1,
+      "media": "tv"
+    }
+  ],
+  "anime": [
+    {
+      "tmdb_id": "1429",
+      "title": "Attack on Titan",
+      "year": "2013",
+      "season": 1,
+      "episode": 1,
+      "mal_id": "16498",
+      "anilist_id": "16498",
+      "media": "anime"
+    },
+    {
+      "tmdb_id": "95479",
+      "title": "Jujutsu Kaisen",
+      "year": "2020",
+      "season": 1,
+      "episode": 1,
+      "mal_id": "40748",
+      "anilist_id": "113415",
+      "media": "anime"
+    },
+    {
+      "tmdb_id": "37854",
+      "title": "One Piece",
+      "year": "1999",
+      "season": 1,
+      "episode": 1,
+      "mal_id": "21",
+      "anilist_id": "21",
+      "media": "anime"
+    },
+    {
+      "tmdb_id": "85937",
+      "title": "Demon Slayer",
+      "year": "2019",
+      "season": 1,
+      "episode": 1,
+      "mal_id": "38000",
+      "anilist_id": "101922",
+      "media": "anime"
+    }
+  ],
+  "drama": [
+    {
+      "tmdb_id": "93405",
+      "imdb_id": "tt10919420",
+      "title": "Squid Game",
+      "year": "2021",
+      "season": 1,
+      "episode": 1,
+      "media": "tv"
+    },
+    {
+      "tmdb_id": "100757",
+      "title": "Crash Landing on You",
+      "year": "2019",
+      "season": 1,
+      "episode": 1,
+      "media": "tv"
+    }
+  ]
+}

@@ -96,34 +96,54 @@ function extract(ctx) {
     return chain;
   }
 
+  function storageBlock(html) {
+    var m = html.match(/window\[['\"](?:movie|show)_storage['\"]\]\s*=\s*\{/);
+    if (!m) return '';
+    var start = m.index + m[0].length - 1;
+    var depth = 0;
+    for (var i = start; i < html.length; i++) {
+      var ch = html.charAt(i);
+      if (ch === '{') depth++;
+      else if (ch === '}') {
+        depth--;
+        if (depth === 0) return html.slice(start + 1, i);
+      }
+    }
+    return '';
+  }
+
   function getEpisodeId(html, s, e) {
-    var storageMatch = html.match(
-      /window\[['\"](?:movie|show)_storage['\"]\]\s*=\s*\{([^}]+)\}/,
+    var block = storageBlock(html);
+    var flat = html.match(
+      new RegExp(
+        "episode\\s*:\\s*['\\\"]" +
+          e +
+          "['\\\"][\\s\\S]{0,120}id_episode\\s*:\\s*(\\d+)[\\s\\S]{0,80}season\\s*:\\s*['\\\"]" +
+          s +
+          "['\\\"]",
+      ),
     );
-    if (storageMatch) {
-      var block = storageMatch[1];
-      var sm = block.match(/seasons\s*:\s*(\[[\s\S]+?\])\s*[,}]/);
+    if (flat) return flat[1];
+    if (block) {
+      var sm = block.match(/seasons\s*:\s*(\[[\s\S]*\])/);
       if (sm && sm[1]) {
         try {
           var seasons = JSON.parse(sm[1]);
           if (Array.isArray(seasons)) {
-            var season = null;
             for (var i = 0; i < seasons.length; i++) {
               var x = seasons[i];
               if (!x || typeof x !== 'object') continue;
+              if (String(x.season) === String(s) && String(x.episode) === String(e)) {
+                return String(x.id_episode || x.id || '');
+              }
               var sn =
                 x.season != null
                   ? x.season
                   : x.meta && x.meta.season != null
                     ? x.meta.season
                     : null;
-              if (String(sn) === String(s)) {
-                season = x;
-                break;
-              }
-            }
-            if (season && season.episodes) {
-              var eps = season.episodes;
+              if (String(sn) !== String(s) || !x.episodes) continue;
+              var eps = x.episodes;
               if (Array.isArray(eps)) {
                 for (var j = 0; j < eps.length; j++) {
                   if (
@@ -134,23 +154,6 @@ function extract(ctx) {
                     return String(eps[j].id_episode || eps[j].id || '');
                   }
                 }
-              } else if (typeof eps === 'object') {
-                var ep = eps[String(e)];
-                if (!ep) {
-                  var keys = Object.keys(eps);
-                  for (var k = 0; k < keys.length; k++) {
-                    var cand = eps[keys[k]];
-                    if (
-                      cand &&
-                      typeof cand === 'object' &&
-                      String(cand.episode) === String(e)
-                    ) {
-                      ep = cand;
-                      break;
-                    }
-                  }
-                }
-                if (ep) return String(ep.id_episode || ep.id || '');
               }
             }
           }
@@ -199,11 +202,8 @@ function extract(ctx) {
         .then(function (r) {
           if (!r.ok) return [];
           return r.text().then(function (html) {
-            var storageMatch = html.match(
-              /window\[['\"](?:movie|show)_storage['\"]\]\s*=\s*\{([^}]+)\}/,
-            );
-            if (!storageMatch || !storageMatch[1]) return [];
-            var block = storageMatch[1];
+            var block = storageBlock(html);
+            if (!block) return [];
             var hashMatch = block.match(/hash\s*:\s*['\"]([^'\"]+)['\"]/);
             var expiresMatch = block.match(/expires\s*:\s*(\d+)/);
             if (!hashMatch || !expiresMatch) return [];
@@ -279,7 +279,9 @@ function extract(ctx) {
                       ? '1080p'
                       : q.indexOf('720') >= 0
                         ? '720p'
-                        : q + ' p';
+                        : q.indexOf('480') >= 0
+                          ? '480p'
+                          : q;
                   rows.push({
                     url: url,
                     name: 'LookMovie · ' + qualityLabel,

@@ -159,5 +159,30 @@ function extract(ctx) {
     })
     .catch(function () {
       return rows;
+    })
+    .then(function (found) {
+      var playable = (found || []).filter(function (r) {
+        return r && r.url && r.name !== 'Bcine · Direct Master';
+      });
+      if (playable.length) return found;
+      if (typeof ctx.browserSniff !== 'function') return found;
+      var embed = isTv
+        ? 'https://1embed.lol/tv/' + tmdbId + '/' + (season || 1) + '/' + (episode || 1)
+        : 'https://1embed.lol/movie/' + tmdbId;
+      return ctx.browserSniff(embed, { timeoutMs: 20000 }).then(function (sniff) {
+        var urls = sniff && Array.isArray(sniff.urls) ? sniff.urls : [];
+        urls.forEach(function (u) {
+          if (!u || !/\.m3u8(\?|$)|\.mp4(\?|$)/i.test(u)) return;
+          found.push({
+            url: u,
+            name: 'Bcine · 1Embed',
+            quality: '1080p',
+            headers: { 'User-Agent': ua, Referer: 'https://1embed.lol/', Origin: 'https://1embed.lol' },
+          });
+        });
+        return found;
+      }).catch(function () {
+        return found;
+      });
     });
 }

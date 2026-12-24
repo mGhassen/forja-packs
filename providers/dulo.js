@@ -1,10 +1,13 @@
 var SPECS = {
-  base: 'https://dulo.mov',
+  base: 'https://dulo.foo',
+  // API still emits stale zstream-proxy1.spiderswith… hosts; live site rewrites to VITE_PROXY_URL.
+  proxy: 'https://zstream-proxy3.chandlerjaramillojxcs.workers.dev',
 };
 
 function extract(ctx) {
   var cfg = Object.assign({}, SPECS, ctx.config || {});
   var base = String(cfg.base || SPECS.base).replace(/\/$/, '');
+  var proxyOrigin = String(cfg.proxy || SPECS.proxy).replace(/\/$/, '');
   var ua =
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
   var playbackHeaders = {
@@ -40,12 +43,26 @@ function extract(ctx) {
     return m ? m[1] + 'p' : '1080p';
   }
 
+  function rewriteProxyUrl(url) {
+    var raw = String(url || '');
+    if (!raw || raw.indexOf('http') !== 0) return '';
+    // EngineJS has no URL(); rewrite stale zstream hosts with string replace.
+    // Live site injects VITE_PROXY_URL (proxy3 on PROXY_WORKER_DOMAIN).
+    var m = raw.match(/^(https?:\/\/)([^/?#]+)(\/.*)?$/i);
+    if (!m) return raw;
+    var host = m[2];
+    if (/^zstream-proxy\d+\./i.test(host) || /spiderswithwebswithhallowness\.online$/i.test(host)) {
+      return proxyOrigin + (m[3] || '/');
+    }
+    return raw;
+  }
+
   function subtitlesFrom(item) {
     var caps = item && Array.isArray(item.captions) ? item.captions : [];
     var rows = [];
     for (var i = 0; i < caps.length; i++) {
       var cap = caps[i];
-      var url = cap && String(cap.url || '');
+      var url = rewriteProxyUrl(cap && String(cap.url || ''));
       if (!url || url.indexOf('http') !== 0) continue;
       rows.push({
         url: url,
@@ -61,7 +78,7 @@ function extract(ctx) {
     for (var i = 0; i < list.length; i++) {
       var item = list[i];
       if (!item || typeof item !== 'object') continue;
-      var url = String(item.url || '');
+      var url = rewriteProxyUrl(item.url || '');
       if (!url || url.indexOf('http') !== 0 || seen[url]) continue;
       seen[url] = true;
       var label = String(item.label || 'Stream');
@@ -133,9 +150,7 @@ function extract(ctx) {
   if (runtime > 0) extra.runtime = String(Math.round(runtime));
 
   var seen = {};
-  return Promise.all([
-    fetchSources('/api/sources/additional', extra, seen, 3),
-  ])
+  return Promise.all([fetchSources('/api/sources/additional', extra, seen, 3)])
     .then(function (groups) {
       var out = [];
       for (var i = 0; i < groups.length; i++) {

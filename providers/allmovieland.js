@@ -104,17 +104,14 @@ function extract(ctx) {
   }
 
   function parseP3(embedHtml) {
-    var raw = String(embedHtml || '');
+    var html = String(embedHtml || '');
+    var raw = html;
     try {
       var embed$ = ctx.html(embedHtml);
-      var picked = embed$('body > script').last().html() || '';
-      if (!picked) {
-        embed$('script').each(function () {
-          var s = embed$(this).html() || '';
-          if (/p3\s*=/.test(s) || /"file"\s*:/.test(s)) picked = s;
-        });
-      }
-      if (picked) raw = picked;
+      embed$('script').each(function () {
+        var s = embed$(this).html() || '';
+        if (/p3\s*=/.test(s) || /"file"\s*:/.test(s) || /HDVBPlayer/.test(s)) raw = s;
+      });
     } catch (e) { /* fall through to full-html regex */ }
     var p3M = raw.match(/let\s+p3\s*=\s*(\{[\s\S]*?\});/) ||
       raw.match(/var\s+p3\s*=\s*(\{[\s\S]*?\});/) ||
@@ -122,8 +119,8 @@ function extract(ctx) {
     if (p3M) {
       try { return JSON.parse(p3M[1]); } catch (e) { /* continue */ }
     }
-    var fileM = raw.match(/"file"\s*:\s*"([^"]+)"/);
-    var keyM = raw.match(/"key"\s*:\s*"([^"]+)"/);
+    var fileM = raw.match(/"file"\s*:\s*"([^"]+)"/) || html.match(/"file"\s*:\s*"([^"]+)"/);
+    var keyM = raw.match(/"key"\s*:\s*"([^"]+)"/) || html.match(/"key"\s*:\s*"([^"]+)"/);
     if (fileM && keyM) {
       return { file: fileM[1].replace(/\\\//g, '/'), key: keyM[1].replace(/\\\//g, '/') };
     }

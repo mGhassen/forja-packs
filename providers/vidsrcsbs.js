@@ -132,7 +132,13 @@ function extract(ctx) {
         return r.json();
       })
       .then(function (j) {
-        return j ? nxshaDecode(j._hash) : null;
+        if (!j) {
+          ctx.log('nxsha ' + path + ' empty json');
+          return null;
+        }
+        var decoded = nxshaDecode(j._hash);
+        if (!decoded) ctx.log('nxsha ' + path + ' decode failed');
+        return decoded;
       })
       .catch(function (e) {
         ctx.error('nxsha ' + path + ': ' + (e && e.message ? e.message : e));
@@ -296,6 +302,46 @@ function extract(ctx) {
     });
   }
 
+  function sniffNxsha() {
+    if (typeof ctx.browserSniff !== 'function') return Promise.resolve([]);
+    var page =
+      nxshaOrigin +
+      (isMovie
+        ? '/embed/movie/' + tmdbId
+        : '/embed/tv/' + tmdbId + '/' + season + '/' + episode);
+    ctx.log('vidsrcsbs sniff ' + page);
+    return ctx.browserSniff(page, { timeoutMs: 28000 }).then(function (payload) {
+      var urls = (payload && payload.urls) || [];
+      var cookie = payload && payload.cookie ? String(payload.cookie) : '';
+      var hdrs = { 'User-Agent': ua, Referer: nxshaOrigin + '/' };
+      if (cookie) hdrs.Cookie = cookie;
+      var seen = {};
+      var masters = [];
+      urls.forEach(function (u) {
+        u = String(u || '');
+        if (!/^https?:\/\//i.test(u) || seen[u]) return;
+        if (!/\/master\.(m3u8|mpd)(\?|$)/i.test(u) && !/\.m3u8(\?|$)/i.test(u)) return;
+        if (/media\.m4s/i.test(u)) return;
+        seen[u] = 1;
+        masters.push({
+          url: preferHlsMaster(u),
+          name: 'VidSrc.sbs · Nxsha',
+          headers: hdrs,
+        });
+      });
+      var out = masters;
+      ctx.log('vidsrcsbs sniff streams=' + out.length);
+      return out;
+    });
+  }
+
+  function nxshaThenSniff(label) {
+    return nxshaStreams(label).then(function (rows) {
+      if (rows && rows.length) return rows;
+      return sniffNxsha();
+    });
+  }
+
   return ctx
     .fetch(embed, { headers: headers })
     .then(function (r) {
@@ -305,7 +351,7 @@ function extract(ctx) {
     .then(function (html) {
       if (/just a moment|cf-challenge|challenge-platform/i.test(html)) {
         ctx.log('cloudflare challenge — falling back to nxsha API');
-        return nxshaStreams('VidSrc.sbs');
+        return nxshaThenSniff('VidSrc.sbs');
       }
       return fromCfg(html).then(function (cfgRows) {
         if (cfgRows.length) {
@@ -313,17 +359,11 @@ function extract(ctx) {
           return cfgRows;
         }
         ctx.log('CFG empty — nxsha API fallback (Decryptor)');
-        return nxshaStreams('VidSrc.sbs').then(function (rows) {
-          ctx.log('streams=' + rows.length);
-          return rows;
-        });
+        return nxshaThenSniff('VidSrc.sbs');
       });
     })
     .catch(function (e) {
       ctx.error(e && e.message ? e.message : e);
-      return nxshaStreams('VidSrc.sbs').then(function (rows) {
-        ctx.log('streams=' + rows.length);
-        return rows;
-      });
+      return nxshaThenSniff('VidSrc.sbs');
     });
 }

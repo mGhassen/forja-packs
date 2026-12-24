@@ -1,6 +1,6 @@
 var SPECS = {
-  "origin": "https://primesrc.me",
-  "tmdbKey": "439c478a771f35c05022f9feabcca01c"
+  origin: 'https://primesrc.me',
+  tmdbKey: '439c478a771f35c05022f9feabcca01c',
 };
 
 function extract(ctx) {
@@ -12,6 +12,9 @@ function extract(ctx) {
   var isTv = ctx.type !== 'movie';
   var tmdbId = String(ctx.tmdbId || '').trim();
   if (!tmdbId) return Promise.resolve([]);
+
+  var http =
+    typeof ctx.chromeFetch === 'function' ? ctx.chromeFetch.bind(ctx) : ctx.fetch.bind(ctx);
 
   var embedReferer = isTv
     ? origin +
@@ -30,7 +33,7 @@ function extract(ctx) {
   };
 
   function getJson(url) {
-    return ctx.fetch(url, { headers: headers }).then(function (r) {
+    return http(url, { headers: headers }).then(function (r) {
       if (!r.ok) throw new Error('HTTP ' + r.status);
       return r.json();
     });
@@ -38,15 +41,20 @@ function extract(ctx) {
 
   function tmdbImdb() {
     var kind = isTv ? 'tv' : 'movie';
-    return getJson(
-      'https://tmdb.forjahq.xyz/3/' +
-        kind +
-        '/' +
-        encodeURIComponent(tmdbId) +
-        '?api_key=' +
-        encodeURIComponent(tmdbKey) +
-        '&append_to_response=external_ids',
-    )
+    return ctx
+      .fetch(
+        'https://tmdb.forjahq.xyz/3/' +
+          kind +
+          '/' +
+          encodeURIComponent(tmdbId) +
+          '?api_key=' +
+          encodeURIComponent(tmdbKey) +
+          '&append_to_response=external_ids',
+        { headers: { Accept: 'application/json', 'User-Agent': ua } },
+      )
+      .then(function (r) {
+        return r.json();
+      })
       .then(function (d) {
         return (d.external_ids && d.external_ids.imdb_id) || '';
       })
@@ -73,66 +81,45 @@ function extract(ctx) {
     return getJson(q);
   }
 
-  function resolveKey(key, serverName) {
-    if (!key) return Promise.resolve([]);
-    return getJson(origin + '/api/v1/l?key=' + encodeURIComponent(key))
-      .then(function (j) {
-        var url = (j && (j.url || j.link || j.file || j.src || j.embed)) || '';
-        if (!url && j && j.data) {
-          url = j.data.url || j.data.link || j.data.embed || j.data.file || '';
-        }
-        if (!url && j && j.result) {
-          url = j.result.url || j.result.link || j.result.embed || '';
-        }
-        if (!url) return [];
-        if (/\.m3u8|\.mp4/i.test(url)) {
-          return [{ url: url, name: 'PrimeSrc ' + (serverName || ''), headers: headers }];
-        }
-        return ctx.hop(url).then(function (rows) {
-          return (rows || []).map(function (r) {
-            return Object.assign({}, r, { name: 'PrimeSrc ' + (serverName || r.name || '') });
-          });
-        });
-      })
-      .catch(function () {
-        return [];
-      });
+  function pickUrl(j) {
+    if (!j) return '';
+    var url = j.url || j.link || j.file || j.src || j.embed || '';
+    if (!url && j.data) {
+      url = j.data.url || j.data.link || j.data.embed || j.data.file || '';
+    }
+    if (!url && j.result) {
+      url = j.result.url || j.result.link || j.result.embed || '';
+    }
+    return url ? String(url) : '';
   }
 
-  function scrapeEmbed(html) {
-    var urls = [];
-    var re = /https?:\/\/[^"'\\\s<>]+(?:\.m3u8|\.mp4)[^"'\\\s<>]*/gi;
-    var m;
-    while ((m = re.exec(String(html || '')))) urls.push(m[0]);
-    String(html || '').replace(/<iframe[^>]*src=["']([^"']+)["']/gi, function (_, s) {
-      urls.push(s);
-      return _;
+  function rank(name) {
+    var n = String(name || '').toLowerCase();
+    if (n.indexOf('mixdrop') >= 0) return 0;
+    if (n.indexOf('filemoon') >= 0 || n.indexOf('byse') >= 0) return 1;
+    if (n.indexOf('dood') >= 0) return 2;
+    if (n.indexOf('lulu') >= 0) return 3;
+    if (n.indexOf('primevid') >= 0) return 4;
+    return 5;
+  }
+
+  function sniffUrl(url, serverName) {
+    if (typeof ctx.browserSniff !== 'function') return Promise.resolve([]);
+    return ctx.browserSniff(url, { timeoutMs: 18000 }).then(function (sn) {
+      var urls = (sn && sn.urls) || [];
+      return urls
+        .filter(function (u) {
+          return u && /\.m3u8|\.mp4/i.test(u);
+        })
+        .map(function (u) {
+          return {
+            url: u,
+            name: 'PrimeSrc ' + (serverName || ''),
+            headers: headers,
+            pngStrip: 'auto',
+          };
+        });
     });
-    return urls;
-  }
-
-  function hopEmbedFallback() {
-    return ctx
-      .fetch(embedReferer, { headers: Object.assign({}, headers, { Accept: 'text/html,application/xhtml+xml' }) })
-      .then(function (r) {
-        return r.text();
-      })
-      .then(function (html) {
-        var urls = scrapeEmbed(html).slice(0, 8);
-        return Promise.all(
-          urls.map(function (u) {
-            if (/\.m3u8|\.mp4/i.test(u)) {
-              return Promise.resolve([{ url: u, name: 'PrimeSrc', headers: headers }]);
-            }
-            return ctx.hop(u);
-          }),
-        ).then(function (groups) {
-          return [].concat.apply([], groups);
-        });
-      })
-      .catch(function () {
-        return [];
-      });
   }
 
   return tmdbImdb()
@@ -140,19 +127,51 @@ function extract(ctx) {
       return listServers(imdbId);
     })
     .then(function (payload) {
-      var servers = (payload && payload.servers) || [];
+      var servers = ((payload && payload.servers) || []).slice().sort(function (a, b) {
+        return rank(a && a.name) - rank(b && b.name);
+      });
       if (!servers.length) return [];
       var seen = {};
-      var tasks = servers.slice(0, 12).map(function (s) {
-        if (!s || !s.key || seen[s.key]) return Promise.resolve([]);
-        seen[s.key] = true;
-        return resolveKey(s.key, s.name || '');
-      });
-      return Promise.all(tasks).then(function (groups) {
-        var out = [].concat.apply([], groups);
-        if (out.length) return out;
-        return hopEmbedFallback();
-      });
+      var sniffLater = [];
+      return servers
+        .reduce(function (prev, s) {
+          return prev.then(function (acc) {
+            if (acc.length) return acc;
+            if (!s || !s.key || seen[s.key]) return acc;
+            seen[s.key] = true;
+            return getJson(origin + '/api/v1/l?key=' + encodeURIComponent(s.key))
+              .then(function (j) {
+                var url = pickUrl(j);
+                if (!url) return acc;
+                if (/\.m3u8|\.mp4/i.test(url)) {
+                  return [{ url: url, name: 'PrimeSrc ' + (s.name || ''), headers: headers }];
+                }
+                if (/byseraguci|bxpway|primevid|primesunny|byse/i.test(url)) {
+                  sniffLater.push({ url: url, name: s.name || '' });
+                }
+                return ctx.hop(url).then(function (rows) {
+                  var mapped = (rows || []).map(function (r) {
+                    return Object.assign({}, r, {
+                      name: 'PrimeSrc ' + (s.name || r.name || ''),
+                    });
+                  });
+                  return mapped.length ? mapped : acc;
+                });
+              })
+              .catch(function () {
+                return acc;
+              });
+          });
+        }, Promise.resolve([]))
+        .then(function (rows) {
+          if (rows.length) return rows;
+          return sniffLater.reduce(function (prev, item) {
+            return prev.then(function (acc) {
+              if (acc.length) return acc;
+              return sniffUrl(item.url, item.name);
+            });
+          }, Promise.resolve([]));
+        });
     })
     .catch(function () {
       return [];

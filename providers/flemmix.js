@@ -1,6 +1,6 @@
-// Flemmix (flemmix.rip): French VF / VOSTFR films and series, matched by title. Pack prelude: _fr_anime_embeds.js.
+// Flemmix (flemmix.ink): French VF / VOSTFR films and series, matched by title. Pack prelude: _fr_anime_embeds.js.
 var SPECS = {
-  domain: 'https://flemmix.rip',
+  domain: 'https://flemmix.ink',
   tmdbBase: 'https://tmdb.forjahq.xyz/3',
   tmdbKey: '1865f43a0549ca50d341dd9ab8b29f49',
   maxSearchPages: 3,
@@ -19,6 +19,7 @@ var FLEMMIX_LANGS = {
 };
 
 var FLEMMIX_FILM_PATH = /^\/(film-en-streaming|film-ancien|films-prochainement)\//;
+var FLEMMIX_SESSION = '';
 
 // Vidara players: POST `/api/stream` → `streaming_url` (HLS).
 var FLEMMIX_VIDARA_HOSTS = { 'vidara.to': 1 };
@@ -93,16 +94,27 @@ function flemmixLinks(html) {
   return out;
 }
 
+function flemmixCookieHeader() {
+  return FLEMMIX_SESSION ? FLEMMIX_COOKIE + '; ' + FLEMMIX_SESSION : FLEMMIX_COOKIE;
+}
+
+function flemmixRememberCookie(r) {
+  var raw = r && r.headers && typeof r.headers.get === 'function' ? r.headers.get('set-cookie') : '';
+  var m = /flemmix_session=[^;,\s]+/i.exec(String(raw || ''));
+  if (m) FLEMMIX_SESSION = m[0];
+}
+
 function flemmixFetch(ctx, url, opts) {
   var o = opts || {};
   var headers = Object.assign(
-    { 'User-Agent': FLEMMIX_UA, Cookie: FLEMMIX_COOKIE, Accept: 'text/html,*/*' },
+    { 'User-Agent': FLEMMIX_UA, Cookie: flemmixCookieHeader(), Accept: 'text/html,*/*' },
     o.headers || {},
   );
   return ctx
     .fetch(url, { method: o.method || 'GET', headers: headers, body: o.body })
     .then(function (r) {
-      return r.ok ? r.text() : '';
+      flemmixRememberCookie(r);
+      return r.text();
     })
     .catch(function () {
       return '';
@@ -160,7 +172,7 @@ function flemmixParseResults(html) {
     if (!m) return;
     var path = '';
     try {
-      path = new URL(m[1]).pathname;
+      path = m[1].charAt(0) === '/' ? m[1] : new URL(m[1], 'https://flemmix.ink').pathname;
     } catch (e) {
       return;
     }
@@ -185,14 +197,9 @@ function flemmixSearch(ctx, cfg, query) {
   var maxPages = Math.max(1, Number(cfg.maxSearchPages) || 1);
   var all = [];
   function page(n) {
-    var body =
-      'do=search&subaction=search&full_search=1&titleonly=3' +
-      '&search_start=' + n + '&result_from=' + ((n - 1) * 20 + 1) +
-      '&story=' + encodeURIComponent(query);
-    return flemmixFetch(ctx, domain + '/index.php?do=search', {
-      method: 'POST',
-      body: body,
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Referer: domain + '/' },
+    var url = domain + '/recherche?q=' + encodeURIComponent(query) + (n > 1 ? '&page=' + n : '');
+    return flemmixFetch(ctx, url, {
+      headers: { Referer: domain + '/' },
     }).then(function (html) {
       var res = flemmixParseResults(html);
       all = all.concat(res.items);
@@ -218,7 +225,7 @@ function flemmixFindPages(ctx, cfg, want) {
     return items.filter(function (it) {
       if (seen[it.path] || names.indexOf(it.name) < 0) return false;
       if (isTv) {
-        if (it.film || (it.season || 1) !== season) return false;
+        if (it.film) return false;
       } else {
         if (!it.film) return false;
         if (want.year && it.year && Math.abs(want.year - it.year) > 1) return false;
@@ -242,6 +249,8 @@ function flemmixFindPages(ctx, cfg, want) {
 function flemmixPageEmbeds(html, page, ctx) {
   var h = String(html || '');
   if (ctx.type !== 'tv') {
+    var iframe = h.match(/<iframe[^>]+src=["'](https?:\/\/[^"']+)["']/i);
+    if (iframe) return [{ url: iframe[1], label: '', lang: 'vf' }];
     var start = h.indexOf('<div class="tabs-sel linkstab"');
     var end = h.indexOf('<div class="tabs-b video-box"', start);
     var tabs = start >= 0 ? h.slice(start, end > start ? end : undefined) : '';
@@ -273,6 +282,54 @@ function flemmixPageEmbeds(html, page, ctx) {
     });
   });
   return out;
+}
+
+function flemmixEpisodeEmbeds(ctx, cfg, html, referer) {
+  var ep = Number(ctx.episode) || 1;
+  var csrf = (String(html || '').match(/data-csrf="([^"]+)"/) || [])[1] || '';
+  var tickets = [];
+  var re = /data-ctr-ticket="([^"]+)"\s+data-ctr-language="([^"]+)"/g;
+  var m;
+  while ((m = re.exec(String(html || '')))) {
+    tickets.push({ ticket: m[1], language: m[2] });
+  }
+  var vf = tickets.filter(function (t) {
+    return /^vf/i.test(t.language);
+  });
+  var vs = tickets.filter(function (t) {
+    return /vost/i.test(t.language);
+  });
+  var pick = (vf[ep - 1] && { ticket: vf[ep - 1].ticket, lang: 'vf', language: vf[ep - 1].language }) ||
+    (vs[ep - 1] && { ticket: vs[ep - 1].ticket, lang: 'vostfr', language: vs[ep - 1].language });
+  if (!pick || !csrf) return Promise.resolve([]);
+  var body =
+    'episode=' + encodeURIComponent(pick.ticket) +
+    '&language=' + encodeURIComponent(pick.language) +
+    '&_csrf=' + encodeURIComponent(csrf);
+  return flemmixFetch(ctx, cfg.domain + '/ajax/ctr/lecteurs-episode', {
+    method: 'POST',
+    body: body,
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+      'X-Requested-With': 'XMLHttpRequest',
+      Referer: referer,
+    },
+  }).then(function (text) {
+    var payload;
+    try {
+      payload = JSON.parse(text || '');
+    } catch (e) {
+      return [];
+    }
+    var sources = payload && Array.isArray(payload.sources) ? payload.sources : [];
+    return sources
+      .filter(function (s) {
+        return s && /^https?:\/\//i.test(s.source_url);
+      })
+      .map(function (s) {
+        return { url: s.source_url, label: s.source_name || '', lang: pick.lang };
+      });
+  });
 }
 
 function flemmixResolveVidara(ctx, embedUrl) {
@@ -322,8 +379,14 @@ function extract(ctx) {
     .then(function (pages) {
       return Promise.all(
         pages.map(function (page) {
-          return flemmixFetch(ctx, cfg.domain + page.path, { headers: { Referer: referer } }).then(function (html) {
-            return flemmixPageEmbeds(html, page, ctx);
+          var path = page.path;
+          if (ctx.type === 'tv' && /\/serie-en-streaming\//.test(path) && !/saison-\d+\.html$/i.test(path)) {
+            path = path.replace(/\.html$/i, '-saison-' + (Number(ctx.season) || 1) + '.html');
+          }
+          return flemmixFetch(ctx, cfg.domain + path, { headers: { Referer: referer } }).then(function (html) {
+            var embeds = flemmixPageEmbeds(html, page, ctx);
+            if (embeds.length || ctx.type !== 'tv') return embeds;
+            return flemmixEpisodeEmbeds(ctx, cfg, html, referer);
           });
         }),
       );

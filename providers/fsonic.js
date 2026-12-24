@@ -14,12 +14,62 @@ function extract(ctx) {
     Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     'Accept-Language': 'en-US,en;q=0.9',
   };
-  if (ctx.type === 'tv' || ctx.type === 'series' || ctx.season != null) {
+  if (ctx.type === 'tv' || ctx.type === 'series') {
     return Promise.resolve([]);
   }
   var title = String(ctx.title || '');
   if (!title) return Promise.resolve([]);
   var yearStr = ctx.year ? String(ctx.year) : '';
+
+  function moviePath(watchSlug) {
+    return String(watchSlug || '').replace(/^\/watch\//, '/movie/');
+  }
+
+  function parseInit(html) {
+    var m = html.match(
+      /init\(\s*'([^']+)'\s*,\s*'[^']*'\s*,\s*'([^']*)'/,
+    );
+    if (m) return { token: m[1], trailer: m[2] || '' };
+    m = html.match(/init\(\s*'([^']+)'\s*,\s*(?:'[^']*',\s*)?'([^']+)'\)/);
+    if (m) return { token: m[1], trailer: m[2] || '' };
+    return null;
+  }
+
+  function rowsFromJson(json) {
+    if (!json || json.status !== 'ok') return [];
+    var groups = [];
+    var file = json.data && json.data.file ? json.data.file : null;
+    if (file && Array.isArray(file.sources)) groups.push(file.sources);
+    if (file && Array.isArray(file.alternatives)) {
+      file.alternatives.forEach(function (g) {
+        if (Array.isArray(g)) groups.push(g);
+      });
+    }
+    var seen = {};
+    var rows = [];
+    var playHeaders = Object.assign({}, headers, { Referer: fshareBase + '/' });
+    groups.forEach(function (group) {
+      group.forEach(function (item) {
+        if (!item || !item.src) return;
+        var rawSrc = String(item.src);
+        var srcUrl = rawSrc.indexOf('http') === 0 ? rawSrc : fshareBase + rawSrc;
+        if (seen[srcUrl]) return;
+        seen[srcUrl] = true;
+        var quality = String(item.quality || '1080');
+        var label = String(item.label || '').trim();
+        var parts = ['FSonic'];
+        if (label) parts.push(label);
+        parts.push(quality + 'p');
+        rows.push({
+          url: srcUrl,
+          name: parts.join(' · '),
+          quality: quality + 'p',
+          headers: playHeaders,
+        });
+      });
+    });
+    return rows;
+  }
 
   return ctx
     .fetch(baseUrl + '/movie/search/' + encodeURIComponent(title), { headers: headers })
@@ -39,25 +89,24 @@ function extract(ctx) {
         }
       }
       if (!watchSlug) return [];
-      return ctx.fetch(baseUrl + watchSlug, { headers: headers }).then(function (wr) {
+      var pagePath = moviePath(watchSlug);
+      return ctx.fetch(baseUrl + pagePath, { headers: headers }).then(function (wr) {
         if (!wr.ok) return [];
         return wr.text().then(function (wHtml) {
-          var match = wHtml.match(/init\('([^']+)',\s*(?:'[^']*',\s*)?'([^']+)'\)/);
-          if (!match) return [];
-          var token = match[1];
-          var trailer = match[2] || '';
+          var parsed = parseInit(wHtml);
+          if (!parsed) return [];
           return ctx
             .fetch(
               baseUrl +
                 '/api/source/' +
-                encodeURIComponent(token) +
+                parsed.token +
                 '?trailer=' +
-                encodeURIComponent(trailer) +
+                encodeURIComponent(parsed.trailer) +
                 '&type=watch',
               {
                 headers: Object.assign({}, headers, {
                   Accept: 'application/json, text/plain, */*',
-                  Referer: baseUrl + watchSlug,
+                  Referer: baseUrl + pagePath,
                 }),
               },
             )
@@ -65,41 +114,7 @@ function extract(ctx) {
               if (!jr.ok) return [];
               return jr.json();
             })
-            .then(function (json) {
-              if (!json || json.status !== 'ok') return [];
-              var groups = [];
-              var file = json.data && json.data.file ? json.data.file : null;
-              if (file && Array.isArray(file.sources)) groups.push(file.sources);
-              if (file && Array.isArray(file.alternatives)) {
-                file.alternatives.forEach(function (g) {
-                  if (Array.isArray(g)) groups.push(g);
-                });
-              }
-              var seen = {};
-              var rows = [];
-              var playHeaders = Object.assign({}, headers, { Referer: fshareBase + '/' });
-              groups.forEach(function (group) {
-                group.forEach(function (item) {
-                  if (!item || !item.src) return;
-                  var rawSrc = String(item.src);
-                  var srcUrl = rawSrc.indexOf('http') === 0 ? rawSrc : fshareBase + rawSrc;
-                  if (seen[srcUrl]) return;
-                  seen[srcUrl] = true;
-                  var quality = String(item.quality || '1080');
-                  var label = String(item.label || '').trim();
-                  var parts = ['FSonic'];
-                  if (label) parts.push(label);
-                  parts.push(quality + 'p');
-                  rows.push({
-                    url: srcUrl,
-                    name: parts.join(' · '),
-                    quality: quality + 'p',
-                    headers: playHeaders,
-                  });
-                });
-              });
-              return rows;
-            });
+            .then(rowsFromJson);
         });
       });
     })
